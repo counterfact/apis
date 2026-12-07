@@ -4,6 +4,8 @@ import type { EnvironmentPost } from "../types/components/schemas/EnvironmentPos
 import type { FeatureFlag } from "../types/components/schemas/FeatureFlag.js";
 import type { FeatureFlagBody } from "../types/components/schemas/FeatureFlagBody.js";
 import type { FeatureFlagStatusAcrossEnvironments } from "../types/components/schemas/FeatureFlagStatusAcrossEnvironments.js";
+import type { flagLinkPost } from "../types/components/schemas/flagLinkPost.js";
+import type { FlagLinkRep } from "../types/components/schemas/FlagLinkRep.js";
 import type { FlagStatusRep } from "../types/components/schemas/FlagStatusRep.js";
 import type { PatchOperation } from "../types/components/schemas/PatchOperation.js";
 import type { Project } from "../types/components/schemas/Project.js";
@@ -21,7 +23,19 @@ export type ErrorDetail = {
   [key: string]: unknown;
 };
 
+const domainErrorBrand = Symbol.for("@counterfact/launchdarkly/DomainError");
+
 export class DomainError extends Error {
+  readonly [domainErrorBrand] = true;
+
+  static is(error: unknown): error is DomainError {
+    return (
+      error instanceof Error &&
+      domainErrorBrand in error &&
+      error[domainErrorBrand] === true
+    );
+  }
+
   readonly status: number;
   readonly detail: ErrorDetail;
 
@@ -38,7 +52,7 @@ export class DomainError extends Error {
 }
 
 export function domainErrorDetail(error: unknown): ErrorDetail {
-  if (error instanceof DomainError) return error.toDetail();
+  if (DomainError.is(error)) return error.toDetail();
   return { code: "internal_error", message: "Unexpected simulator error" };
 }
 
@@ -104,6 +118,7 @@ export type ProjectState = {
   project: Project;
   environments: Record<string, Environment>;
   flags: Record<string, FeatureFlag>;
+  flagLinks: Map<string, Array<FlagLinkRep>>;
   segments: Record<string, Record<string, UserSegment>>;
 };
 
@@ -155,6 +170,15 @@ function requireStringArray(value: unknown, field: string): Array<string> {
     invalid(`${field} must be an array of strings`, { field });
   }
   return value as Array<string>;
+}
+
+function requireFlagLinkUrl(value: unknown): string {
+  const href = requireString(value, "deepLink");
+  const url = URL.parse(href);
+  if (!url || !["https:", "http:"].includes(url.protocol)) {
+    invalid("deepLink must be an absolute HTTP or HTTPS URL");
+  }
+  return href;
 }
 
 function decodePointer(path: string): Array<string> {
@@ -590,6 +614,7 @@ function createFlagEnvironment(
 
 export class Context {
   public state: SimulatorState = emptyState();
+  private nextFlagLinkId = 1;
 
   constructor($: Context$) {
     void $;
@@ -597,6 +622,7 @@ export class Context {
 
   reset(nextState: SimulatorState = emptyState()): void {
     this.state = clone(nextState);
+    if (Object.keys(nextState.projects).length === 0) this.nextFlagLinkId = 1;
   }
 
   isAuthorized(token: unknown): boolean {
@@ -639,6 +665,7 @@ export class Context {
       project,
       environments: {},
       flags: {},
+      flagLinks: new Map(),
       segments: {},
     };
     this.state.projects[body.key] = projectState;
@@ -857,7 +884,7 @@ export class Context {
         typedConfig.version += 1;
         typedConfig.lastModified = FIXED_TIMESTAMP;
       }
-      if (deleted) delete project.flags[flagKey];
+      if (deleted) this.deleteFlag(projectKey, flagKey);
       else project.flags[flagKey] = candidate;
     }
     return clone(candidate);
@@ -867,6 +894,122 @@ export class Context {
     const project = this.requireProject(projectKey);
     this.requireFlag(projectKey, flagKey);
     delete project.flags[flagKey];
+    project.flagLinks.delete(flagKey);
+  }
+
+  listFlagLinks(projectKey: string, flagKey: string): Array<FlagLinkRep> {
+    return clone(
+      this.state.projects[projectKey]?.flagLinks?.get(flagKey) ?? [],
+    );
+  }
+
+  createFlagLink(
+    projectKey: string,
+    flagKey: string,
+    body: flagLinkPost,
+  ): FlagLinkRep {
+    this.requireFlag(projectKey, flagKey);
+    const project = this.requireProject(projectKey);
+    const links = project.flagLinks.get(flagKey) ?? [];
+    const deepLink = requireFlagLinkUrl(body.deepLink);
+    const timestamp = body.timestamp ?? FIXED_TIMESTAMP;
+    if (!Number.isSafeInteger(timestamp) || Math.abs(timestamp) > 8.64e15) {
+      invalid("timestamp must be a valid Unix millisecond value");
+    }
+    if (body.key !== undefined) {
+      requireString(body.key, "key");
+      if (links.some(({ _key }) => _key === body.key)) {
+        invalid(`Flag link key '${body.key}' is already in use`);
+      }
+    }
+
+    let id: string;
+    do {
+      id = (this.nextFlagLinkId++).toString(16).padStart(24, "0");
+    } while (links.some(({ _id }) => _id === id));
+    const iso = new Date(timestamp).toISOString();
+    const record: FlagLinkRep = {
+      _id: id,
+      _links: {
+        flag: link(
+          `/api/v2/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`,
+        ),
+      },
+      _deepLink: deepLink,
+      _createdAt: FIXED_TIMESTAMP,
+      _timestamp: {
+        milliseconds: timestamp,
+        seconds: Math.floor(timestamp / 1000),
+        rfc3339: iso,
+        simple: iso.replace("T", " ").slice(0, 19),
+      },
+      _key: body.key,
+      _integrationKey: body.integrationKey,
+      _metadata: clone(body.metadata),
+      title: body.title,
+      description: body.description,
+    };
+    links.push(record);
+    project.flagLinks.set(flagKey, links);
+    return clone(record);
+  }
+
+  patchFlagLink(
+    projectKey: string,
+    flagKey: string,
+    id: string,
+    patch: Array<PatchOperation>,
+  ): FlagLinkRep {
+    this.requireFlag(projectKey, flagKey);
+    const links = this.requireProject(projectKey).flagLinks.get(flagKey) ?? [];
+    const index = links.findIndex(({ _id }) => _id === id);
+    const current = links[index];
+    if (!current) return notFound("flag link", id);
+    for (const operation of patch) {
+      if (
+        !["title", "description", "_deepLink", "_metadata"].includes(
+          decodePointer(operation.path ?? "")[0] ?? "",
+        )
+      ) {
+        invalid(
+          "Only link title, description, URL, and metadata can be patched",
+        );
+      }
+    }
+    const candidate = applyJsonPatch(current, patch);
+    requireFlagLinkUrl(candidate._deepLink);
+    for (const field of ["title", "description"] as const) {
+      if (candidate[field] === null) delete candidate[field];
+      if (
+        candidate[field] !== undefined &&
+        typeof candidate[field] !== "string"
+      ) {
+        invalid(`${field} must be a string`);
+      }
+    }
+    if (
+      candidate._metadata !== undefined &&
+      (!candidate._metadata ||
+        typeof candidate._metadata !== "object" ||
+        Array.isArray(candidate._metadata) ||
+        Object.values(candidate._metadata).some(
+          (value) => typeof value !== "string",
+        ))
+    ) {
+      invalid("Flag link metadata must contain string values");
+    }
+    links[index] = candidate;
+    return clone(candidate);
+  }
+
+  deleteFlagLink(projectKey: string, flagKey: string, idOrKey: string): void {
+    this.requireFlag(projectKey, flagKey);
+    const links = this.requireProject(projectKey).flagLinks.get(flagKey) ?? [];
+    const byId = links.findIndex(({ _id }) => _id === idOrKey);
+    const index =
+      byId >= 0 ? byId : links.findIndex(({ _key }) => _key === idOrKey);
+    if (index < 0) notFound("flag link", idOrKey);
+    links.splice(index, 1);
   }
 
   listSegments(projectKey: string, environmentKey: string): Array<UserSegment> {

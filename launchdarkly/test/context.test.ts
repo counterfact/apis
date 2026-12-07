@@ -194,3 +194,52 @@ test("JSON and merge patches persist once and statuses are derived by environmen
     ["production", "staging", "development"],
   );
 });
+
+test("flag links are isolated by flag and discarded when their flag is deleted", async () => {
+  const value = await baseline();
+  const body = {
+    key: "checkout-design",
+    deepLink: "https://example.com/designs/checkout",
+    title: "Checkout design",
+    metadata: { team: "checkout" },
+  };
+  const created = value.createFlagLink(
+    "commerce-platform",
+    "checkout-redesign",
+    body,
+  );
+  body.metadata.team = "changed externally";
+  assert.equal(
+    value.listFlagLinks("commerce-platform", "checkout-redesign")[0]?._metadata
+      ?.team,
+    "checkout",
+  );
+  assert.deepEqual(value.listFlagLinks("commerce-platform", "search-v2"), []);
+  assert.throws(
+    () =>
+      value.patchFlagLink(
+        "commerce-platform",
+        "checkout-redesign",
+        created._id,
+        [
+          { op: "replace", path: "/title", value: "Changed" },
+          { op: "remove", path: "/_id", value: null },
+        ],
+      ),
+    { status: 400 },
+  );
+  assert.equal(
+    value.listFlagLinks("commerce-platform", "checkout-redesign")[0]?.title,
+    "Checkout design",
+  );
+
+  value.deleteFlag("commerce-platform", "checkout-redesign");
+  value.createFlag("commerce-platform", {
+    key: "checkout-redesign",
+    name: "New checkout",
+  });
+  assert.deepEqual(
+    value.listFlagLinks("commerce-platform", "checkout-redesign"),
+    [],
+  );
+});

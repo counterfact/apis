@@ -1,8 +1,9 @@
+import type { COUNTERFACT_RESPONSE } from "../../../counterfact-types/counterfact-response.js";
 import { DomainError } from "../../_.context.js";
 
 type ResponseBuilder = {
-  empty(): unknown;
-  json(body: unknown): unknown;
+  empty(): COUNTERFACT_RESPONSE;
+  json(body: unknown): COUNTERFACT_RESPONSE;
 };
 
 type RouteArgument = { response: unknown };
@@ -15,11 +16,11 @@ export const respondJson = async (
   $: RouteArgument,
   status: number,
   operation: () => unknown | Promise<unknown>,
-): Promise<unknown> => {
+): Promise<COUNTERFACT_RESPONSE> => {
   try {
     return responses($)[status]!.json(await operation());
   } catch (error) {
-    if (error instanceof DomainError) {
+    if (DomainError.is(error)) {
       return responses($)[error.status]!.json(error.toDetail());
     }
     throw error;
@@ -29,12 +30,12 @@ export const respondJson = async (
 export const respondEmpty = async (
   $: RouteArgument,
   operation: () => void | Promise<void>,
-): Promise<unknown> => {
+): Promise<COUNTERFACT_RESPONSE> => {
   try {
     await operation();
     return responses($)[204]!.empty();
   } catch (error) {
-    if (error instanceof DomainError) {
+    if (DomainError.is(error)) {
       return responses($)[error.status]!.json(error.toDetail());
     }
     throw error;

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import test from "node:test";
+
+import type { FlagLinkRep } from "../types/components/schemas/FlagLinkRep.js";
+import type { FlagLinkCollectionRep } from "../types/components/schemas/FlagLinkCollectionRep.js";
 import { fileURLToPath } from "node:url";
 import { counterfact } from "counterfact";
 import { Context } from "../routes/_.context.js";
@@ -199,5 +202,59 @@ test("semantic patches are atomic and dry runs do not persist", async () => {
       }
     ).on,
     false,
+  );
+});
+
+test("clients can create, update, list, and delete links attached to a flag", async () => {
+  context.reset();
+  context.createProject({ key: "checkout", name: "Checkout" });
+  context.createFlag("checkout", { key: "new-flow", name: "New flow" });
+  const path = "/api/v2/flag-links/projects/checkout/flags/new-flow";
+  const empty = await request(path);
+  assert.equal(empty.status, 200);
+  assert.deepEqual(((await empty.json()) as FlagLinkCollectionRep).items, []);
+
+  const create = await request(path, {
+    method: "POST",
+    body: JSON.stringify({
+      key: "review",
+      deepLink: "https://example.com/reviews/checkout",
+      title: "Checkout review",
+    }),
+  });
+  assert.equal(create.status, 201);
+  assert.match(create.headers.get("content-type") ?? "", /^application\/json/);
+  const original = (await create.json()) as FlagLinkRep;
+  assert.equal(original._key, "review");
+  assert.equal(original._deepLink, "https://example.com/reviews/checkout");
+
+  const patch = await request(`${path}/${original._id}`, {
+    method: "PATCH",
+    body: JSON.stringify([
+      { op: "replace", path: "/title", value: "Approved design" },
+    ]),
+  });
+  assert.equal(patch.status, 200);
+  assert.equal(((await patch.json()) as FlagLinkRep).title, "Approved design");
+  const listed = await request(path);
+  assert.deepEqual(
+    ((await listed.json()) as FlagLinkCollectionRep).items.map(
+      ({ title }) => title,
+    ),
+    ["Approved design"],
+  );
+
+  const removed = await request(`${path}/review`, { method: "DELETE" });
+  assert.equal(removed.status, 204);
+  assert.equal(await removed.text(), "");
+  const secondDelete = await request(`${path}/review`, { method: "DELETE" });
+  assert.equal(secondDelete.status, 404);
+  assert.equal(
+    ((await secondDelete.json()) as { code: string }).code,
+    "not_found",
+  );
+  assert.deepEqual(
+    ((await (await request(path)).json()) as FlagLinkCollectionRep).items,
+    [],
   );
 });
