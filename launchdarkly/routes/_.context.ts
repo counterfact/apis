@@ -1,9 +1,28 @@
+import type { FlagTriggerInput } from "../types/components/schemas/FlagTriggerInput.js";
+import type { triggerPost } from "../types/components/schemas/triggerPost.js";
+import type { TriggerWorkflowRep } from "../types/components/schemas/TriggerWorkflowRep.js";
+import type { RootResponse } from "../types/components/schemas/RootResponse.js";
+import type { VersionsRep } from "../types/components/schemas/VersionsRep.js";
+import type { TagCollection } from "../types/components/schemas/TagCollection.js";
+import type { ipList } from "../types/components/schemas/ipList.js";
+import openapi from "../openapi.json" with { type: "json" };
 import type { Context$ } from "../types/_.context.js";
+import type { FlagCopyConfigPost } from "../types/components/schemas/FlagCopyConfigPost.js";
+import type { DependentFlagsByEnvironment } from "../types/components/schemas/DependentFlagsByEnvironment.js";
+import type { MultiEnvironmentDependentFlags } from "../types/components/schemas/MultiEnvironmentDependentFlags.js";
+import type { Defaults } from "../types/components/schemas/Defaults.js";
+import type { UpsertFlagDefaultsPayload } from "../types/components/schemas/UpsertFlagDefaultsPayload.js";
+import type { upsertPayloadRep } from "../types/components/schemas/upsertPayloadRep.js";
 import type { Environment } from "../types/components/schemas/Environment.js";
 import type { EnvironmentPost } from "../types/components/schemas/EnvironmentPost.js";
 import type { FeatureFlag } from "../types/components/schemas/FeatureFlag.js";
+import type { FeatureFlagScheduledChange } from "../types/components/schemas/FeatureFlagScheduledChange.js";
+import type { FlagScheduledChangesInput } from "../types/components/schemas/FlagScheduledChangesInput.js";
+import type { PostFlagScheduledChangesInput } from "../types/components/schemas/PostFlagScheduledChangesInput.js";
 import type { FeatureFlagBody } from "../types/components/schemas/FeatureFlagBody.js";
 import type { FeatureFlagStatusAcrossEnvironments } from "../types/components/schemas/FeatureFlagStatusAcrossEnvironments.js";
+import type { flagLinkPost } from "../types/components/schemas/flagLinkPost.js";
+import type { FlagLinkRep } from "../types/components/schemas/FlagLinkRep.js";
 import type { FlagStatusRep } from "../types/components/schemas/FlagStatusRep.js";
 import type { PatchOperation } from "../types/components/schemas/PatchOperation.js";
 import type { Project } from "../types/components/schemas/Project.js";
@@ -21,7 +40,19 @@ export type ErrorDetail = {
   [key: string]: unknown;
 };
 
+const domainErrorBrand = Symbol.for("@counterfact/launchdarkly/DomainError");
+
 export class DomainError extends Error {
+  readonly [domainErrorBrand] = true;
+
+  static is(error: unknown): error is DomainError {
+    return (
+      error instanceof Error &&
+      domainErrorBrand in error &&
+      error[domainErrorBrand] === true
+    );
+  }
+
   readonly status: number;
   readonly detail: ErrorDetail;
 
@@ -38,7 +69,7 @@ export class DomainError extends Error {
 }
 
 export function domainErrorDetail(error: unknown): ErrorDetail {
-  if (error instanceof DomainError) return error.toDetail();
+  if (DomainError.is(error)) return error.toDetail();
   return { code: "internal_error", message: "Unexpected simulator error" };
 }
 
@@ -100,18 +131,36 @@ export type FlagEnvironmentConfig = {
   [key: string]: unknown;
 };
 
+export type FlagEnvironmentScope = {
+  projectKey: string;
+  featureFlagKey: string;
+  environmentKey: string;
+};
+
+type FlagTrigger = TriggerWorkflowRep & {
+  _id: string;
+  _version: number;
+  enabled: boolean;
+  triggerURL: string;
+};
+
 export type ProjectState = {
   project: Project;
+  flagDefaults?: UpsertFlagDefaultsPayload;
   environments: Record<string, Environment>;
   flags: Record<string, FeatureFlag>;
+  flagLinks: Map<string, Array<FlagLinkRep>>;
+  flagTriggers: Map<string, Map<string, Map<string, FlagTrigger>>>;
+  scheduledChanges: Map<string, Map<string, Array<FeatureFlagScheduledChange>>>;
   segments: Record<string, Record<string, UserSegment>>;
 };
 
 export type SimulatorState = {
   projects: Record<string, ProjectState>;
+  nextResourceId: number;
 };
 
-const emptyState = (): SimulatorState => ({ projects: {} });
+const emptyState = (): SimulatorState => ({ projects: {}, nextResourceId: 1 });
 const link = (href: string) => ({ href, type: "application/json" });
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -155,6 +204,15 @@ function requireStringArray(value: unknown, field: string): Array<string> {
     invalid(`${field} must be an array of strings`, { field });
   }
   return value as Array<string>;
+}
+
+function requireFlagLinkUrl(value: unknown): string {
+  const href = requireString(value, "deepLink");
+  const url = URL.parse(href);
+  if (!url || !["https:", "http:"].includes(url.protocol)) {
+    invalid("deepLink must be an absolute HTTP or HTTPS URL");
+  }
+  return href;
 }
 
 function decodePointer(path: string): Array<string> {
@@ -567,7 +625,7 @@ function createEnvironmentRecord(
 function createFlagEnvironment(
   environment: Environment,
   flagKey: string,
-  offVariation: number,
+  defaults: Defaults,
 ): FlagEnvironmentConfig {
   return {
     _environmentName: environment.name,
@@ -581,11 +639,77 @@ function createFlagEnvironment(
     contextTargets: [],
     rules: [],
     prerequisites: [],
-    fallthrough: { variation: 0 },
-    offVariation,
+    fallthrough: { variation: defaults.onVariation },
+    offVariation: defaults.offVariation,
     trackEvents: false,
     trackEventsFallthrough: false,
   };
+}
+
+const flagCopyFields = {
+  updateOn: ["on"],
+  updateRules: ["rules"],
+  updateFallthrough: ["fallthrough"],
+  updateOffVariation: ["offVariation"],
+  updatePrerequisites: ["prerequisites"],
+  updateTargets: ["targets", "contextTargets"],
+  updateFlagConfigMigrationSettings: ["migrationSettings"],
+} as const;
+
+function flagApiPath(projectKey: string, flagKey: string): string {
+  return `/api/v2/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`;
+}
+
+function flagSite(projectKey: string, environmentKey: string, flagKey: string) {
+  return {
+    href: `/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}/features/${encodeURIComponent(flagKey)}`,
+    type: "text/html",
+  };
+}
+
+function dependsOn(
+  flag: FeatureFlag,
+  environmentKey: string,
+  prerequisiteKey: string,
+): boolean {
+  return flagConfig(flag, environmentKey).prerequisites.some(
+    ({ key }) => key === prerequisiteKey,
+  );
+}
+
+export function flagTriggersPath(scope: FlagEnvironmentScope): string {
+  return `${flagApiPath(scope.projectKey, scope.featureFlagKey)}/triggers/${encodeURIComponent(scope.environmentKey)}`;
+}
+
+function simulatorTriggerUrl(id: string, version: number): string {
+  return `https://launchdarkly-trigger.example.invalid/${id}/${version}`;
+}
+
+export function scheduledChangesPath(scope: FlagEnvironmentScope): string {
+  const project = encodeURIComponent(scope.projectKey);
+  const flag = encodeURIComponent(scope.featureFlagKey);
+  const environment = encodeURIComponent(scope.environmentKey);
+  return `/api/v2/projects/${project}/flags/${flag}/environments/${environment}/scheduled-changes`;
+}
+
+function scheduledExecutionDate(timestamp: unknown): number {
+  if (
+    typeof timestamp !== "number" ||
+    !Number.isSafeInteger(timestamp) ||
+    timestamp <= 0
+  ) {
+    return invalid("executionDate must be a positive Unix millisecond value");
+  }
+  return timestamp;
+}
+
+function singleToggleInstruction(value: unknown): Array<SemanticInstruction> {
+  const kind =
+    Array.isArray(value) && value.length === 1 ? value[0]?.kind : undefined;
+  if (kind !== "turnFlagOn" && kind !== "turnFlagOff") {
+    return invalid("Provide exactly one turnFlagOn or turnFlagOff instruction");
+  }
+  return [{ kind }];
 }
 
 export class Context {
@@ -601,6 +725,86 @@ export class Context {
 
   isAuthorized(token: unknown): boolean {
     return token === SIMULATOR_TOKEN;
+  }
+
+  apiRoot(): RootResponse {
+    const categories = Object.keys(openapi.paths).flatMap((path) => {
+      const category = path.split("/")[3];
+      return category && !category.includes("{") ? [category] : [];
+    });
+    return {
+      links: Object.fromEntries([
+        ["self", link("/api/v2")],
+        ...Array.from(new Set(categories), (category) => [
+          category,
+          link(`/api/v2/${category}`),
+        ]),
+      ]),
+    };
+  }
+
+  apiOpenApi(): object {
+    return openapi;
+  }
+
+  apiVersions(requestedVersion?: string): VersionsRep {
+    const latestVersion = 20240415;
+    const validVersions = [20220603, latestVersion];
+    const requested = Number(requestedVersion);
+    return {
+      validVersions,
+      latestVersion,
+      currentVersion: validVersions.includes(requested)
+        ? requested
+        : latestVersion,
+      beta: requestedVersion === "beta",
+    };
+  }
+
+  apiIpList(): ipList {
+    return {
+      addresses: ["192.0.2.0/24"],
+      outboundAddresses: ["198.51.100.0/24"],
+    };
+  }
+
+  listTags({
+    kind,
+    pre = "",
+    archived = false,
+  }: { kind?: string; pre?: string; archived?: boolean } = {}): TagCollection {
+    const kinds = ["project", "environment", "flag", "segment"];
+    if (kind !== undefined && !kinds.includes(kind))
+      invalid("Unknown tag resource kind");
+    const tags = new Set<string>();
+    const collect = (records: Iterable<{ tags: Array<string> }>) => {
+      for (const record of records) {
+        for (const tag of record.tags) {
+          if (tag.startsWith(pre)) tags.add(tag);
+        }
+      }
+    };
+    for (const project of Object.values(this.state.projects)) {
+      if (!kind || kind === "project") collect([project.project]);
+      if (!kind || kind === "environment")
+        collect(Object.values(project.environments));
+      if (!kind || kind === "flag") {
+        collect(
+          Object.values(project.flags).filter(
+            (flag) => archived || !flag.archived,
+          ),
+        );
+      }
+      if (!kind || kind === "segment") {
+        for (const segments of Object.values(project.segments))
+          collect(Object.values(segments));
+      }
+    }
+    return {
+      items: Array.from(tags).sort(),
+      totalCount: tags.size,
+      _links: { self: link("/api/v2/tags") },
+    };
   }
 
   listProjects(): Array<Project> {
@@ -639,6 +843,9 @@ export class Context {
       project,
       environments: {},
       flags: {},
+      flagLinks: new Map(),
+      flagTriggers: new Map(),
+      scheduledChanges: new Map(),
       segments: {},
     };
     this.state.projects[body.key] = projectState;
@@ -678,6 +885,102 @@ export class Context {
     delete this.state.projects[key];
   }
 
+  getFlagDefaults(projectKey: string): upsertPayloadRep {
+    const project = this.requireProject(projectKey);
+    const defaults = project.flagDefaults ?? {
+      tags: [],
+      temporary: true,
+      booleanDefaults: {
+        trueDisplayName: "True",
+        falseDisplayName: "False",
+        trueDescription: "",
+        falseDescription: "",
+        onVariation: 0,
+        offVariation: 1,
+      },
+      defaultClientSideAvailability: {
+        usingMobileKey:
+          project.project.defaultClientSideAvailability?.usingMobileKey ??
+          false,
+        usingEnvironmentId:
+          project.project.defaultClientSideAvailability?.usingEnvironmentId ??
+          false,
+      },
+    };
+    return {
+      ...clone(defaults),
+      _links: {
+        self: link(
+          `/api/v2/projects/${encodeURIComponent(projectKey)}/flag-defaults`,
+        ),
+      },
+    };
+  }
+
+  putFlagDefaults(
+    projectKey: string,
+    body: UpsertFlagDefaultsPayload,
+  ): upsertPayloadRep {
+    const project = this.requireProject(projectKey);
+    if (!body || typeof body !== "object")
+      return invalid("Flag defaults must be an object");
+    const { tags, temporary, booleanDefaults, defaultClientSideAvailability } =
+      body;
+    requireStringArray(tags, "tags");
+    if (typeof temporary !== "boolean") invalid("temporary must be a boolean");
+    if (
+      !defaultClientSideAvailability ||
+      typeof defaultClientSideAvailability.usingMobileKey !== "boolean" ||
+      typeof defaultClientSideAvailability.usingEnvironmentId !== "boolean"
+    ) {
+      invalid(
+        "defaultClientSideAvailability must provide both SDK availability booleans",
+      );
+    }
+    if (
+      !booleanDefaults ||
+      (
+        [
+          "trueDisplayName",
+          "falseDisplayName",
+          "trueDescription",
+          "falseDescription",
+        ] as const
+      ).some((key) => typeof booleanDefaults[key] !== "string") ||
+      ![0, 1].includes(booleanDefaults.onVariation) ||
+      ![0, 1].includes(booleanDefaults.offVariation)
+    ) {
+      invalid(
+        "booleanDefaults must specify variation labels, descriptions, and indices 0 or 1",
+      );
+    }
+    project.flagDefaults = clone({
+      tags,
+      temporary,
+      booleanDefaults,
+      defaultClientSideAvailability,
+    });
+    return this.getFlagDefaults(projectKey);
+  }
+
+  patchFlagDefaults(
+    projectKey: string,
+    input: Array<PatchOperation> | MergePatchInput["merge"],
+  ): upsertPayloadRep {
+    const { tags, temporary, booleanDefaults, defaultClientSideAvailability } =
+      this.getFlagDefaults(projectKey);
+    const current = {
+      tags,
+      temporary,
+      booleanDefaults,
+      defaultClientSideAvailability,
+    };
+    const candidate = Array.isArray(input)
+      ? applyJsonPatch(current, input)
+      : (applyMergePatch(current, input) as UpsertFlagDefaultsPayload);
+    return this.putFlagDefaults(projectKey, candidate);
+  }
+
   listEnvironments(projectKey: string): Array<Environment> {
     return clone(Object.values(this.requireProject(projectKey).environments));
   }
@@ -702,7 +1005,10 @@ export class Context {
       flag.environments[body.key] = createFlagEnvironment(
         environment,
         flag.key,
-        Math.max(flag.variations.length - 1, 0),
+        flag.defaults ?? {
+          onVariation: 0,
+          offVariation: flag.variations.length - 1,
+        },
       );
       flag._version += 1;
     }
@@ -728,6 +1034,24 @@ export class Context {
     return clone(candidate);
   }
 
+  resetEnvironmentKey(
+    projectKey: string,
+    environmentKey: string,
+    field: "apiKey" | "mobileKey",
+    expiry?: number,
+  ): Environment {
+    const project = this.requireProject(projectKey);
+    const environment = this.getEnvironment(projectKey, environmentKey);
+    if (expiry !== undefined && (!Number.isSafeInteger(expiry) || expiry < 0)) {
+      invalid("expiry must be a non-negative Unix millisecond value");
+    }
+
+    const prefix = field === "apiKey" ? "sdk" : "mob";
+    environment[field] = `${prefix}-simulator-${this.allocateResourceId()}`;
+    project.environments[environmentKey] = environment;
+    return clone(environment);
+  }
+
   deleteEnvironment(projectKey: string, environmentKey: string): void {
     const project = this.requireProject(projectKey);
     if (!project.environments[environmentKey])
@@ -736,6 +1060,10 @@ export class Context {
       invalid("The last environment cannot be deleted");
     delete project.environments[environmentKey];
     delete project.segments[environmentKey];
+    for (const triggers of project.flagTriggers.values())
+      triggers.delete(environmentKey);
+    for (const changes of project.scheduledChanges.values())
+      changes.delete(environmentKey);
     for (const flag of Object.values(project.flags)) {
       delete flag.environments[environmentKey];
       flag._version += 1;
@@ -755,49 +1083,69 @@ export class Context {
     requireString(body.key, "key");
     requireString(body.name, "name");
     if (project.flags[body.key]) conflict("feature flag", body.key);
-    const variations = clone(
-      body.variations ?? [{ value: true }, { value: false }],
-    ).map((variation, index) => ({
-      ...variation,
-      _id: variation._id ?? `${body.key}-variation-${index}`,
-    }));
+    const projectDefaults = project.flagDefaults;
+    const booleanDefaults = projectDefaults?.booleanDefaults;
+    const defaultVariations = booleanDefaults
+      ? [
+          {
+            value: true,
+            name: booleanDefaults.trueDisplayName,
+            description: booleanDefaults.trueDescription,
+          },
+          {
+            value: false,
+            name: booleanDefaults.falseDisplayName,
+            description: booleanDefaults.falseDescription,
+          },
+        ]
+      : [{ value: true }, { value: false }];
+    const variations = clone(body.variations ?? defaultVariations).map(
+      (variation, index) => ({
+        ...variation,
+        _id:
+          ("_id" in variation ? variation._id : undefined) ??
+          `${body.key}-variation-${index}`,
+      }),
+    );
+    const boolean =
+      variations.length === 2 &&
+      variations[0]?.value === true &&
+      variations[1]?.value === false;
+    const defaultIndices = boolean ? booleanDefaults : undefined;
     const defaults = body.defaults ?? {
-      onVariation: 0,
-      offVariation: variations.length - 1,
+      onVariation: defaultIndices?.onVariation ?? 0,
+      offVariation: defaultIndices?.offVariation ?? variations.length - 1,
     };
+    for (const index of [defaults.onVariation, defaults.offVariation]) {
+      if (!Number.isInteger(index) || index < 0 || index >= variations.length) {
+        invalid("Default variation indices must refer to existing variations");
+      }
+    }
     const environments = Object.fromEntries(
       Object.values(project.environments).map((environment) => [
         environment.key,
-        createFlagEnvironment(
-          environment,
-          body.key,
-          defaults.offVariation ?? variations.length - 1,
-        ),
+        createFlagEnvironment(environment, body.key, defaults),
       ]),
     );
     const flag: FeatureFlag = {
       name: body.name,
       key: body.key,
-      kind:
-        variations.length === 2 &&
-        variations[0]?.value === true &&
-        variations[1]?.value === false
-          ? "boolean"
-          : "multivariate",
+      kind: boolean ? "boolean" : "multivariate",
       ...(body.description === undefined
         ? {}
         : { description: body.description }),
       _version: 1,
       creationDate: FIXED_TIMESTAMP,
       clientSideAvailability: clone(
-        body.clientSideAvailability ?? {
-          usingMobileKey: false,
-          usingEnvironmentId: false,
-        },
+        body.clientSideAvailability ??
+          projectDefaults?.defaultClientSideAvailability ?? {
+            usingMobileKey: false,
+            usingEnvironmentId: false,
+          },
       ),
       variations,
-      temporary: body.temporary ?? true,
-      tags: clone(body.tags ?? []),
+      temporary: body.temporary ?? projectDefaults?.temporary ?? true,
+      tags: clone(body.tags ?? projectDefaults?.tags ?? []),
       _links: {
         parent: link(`/api/v2/flags/${projectKey}`),
         self: link(`/api/v2/flags/${projectKey}/${body.key}`),
@@ -857,16 +1205,470 @@ export class Context {
         typedConfig.version += 1;
         typedConfig.lastModified = FIXED_TIMESTAMP;
       }
-      if (deleted) delete project.flags[flagKey];
+      if (deleted) this.deleteFlag(projectKey, flagKey);
       else project.flags[flagKey] = candidate;
     }
     return clone(candidate);
+  }
+
+  copyFlagConfiguration(
+    projectKey: string,
+    flagKey: string,
+    body: FlagCopyConfigPost,
+  ): FeatureFlag {
+    const project = this.requireProject(projectKey);
+    const flag = clone(this.requireFlag(projectKey, flagKey));
+    const sourceKey = requireString(body?.source?.key, "source.key");
+    const targetKey = requireString(body?.target?.key, "target.key");
+    if (sourceKey === targetKey)
+      invalid("Source and target environments must be different");
+    if (
+      !Object.hasOwn(project.environments, sourceKey) ||
+      !Object.hasOwn(project.environments, targetKey)
+    ) {
+      invalid("Source and target must be environments in the project");
+    }
+
+    const source = flagConfig(flag, sourceKey);
+    const target = flagConfig(flag, targetKey);
+    for (const [input, version] of [
+      [body.source, source.version],
+      [body.target, target.version],
+    ] as const) {
+      if (
+        input.currentVersion !== undefined &&
+        input.currentVersion !== version
+      ) {
+        throw new DomainError(
+          409,
+          "optimistic_locking_error",
+          `Flag configuration version in '${input.key}' is ${version}`,
+        );
+      }
+    }
+    const { includedActions, excludedActions } = body;
+    if (includedActions !== undefined && excludedActions !== undefined) {
+      invalid("Specify includedActions or excludedActions");
+    }
+    const requested = requireStringArray(
+      includedActions ?? excludedActions ?? [],
+      "actions",
+    );
+    if (requested.some((action) => !Object.hasOwn(flagCopyFields, action)))
+      invalid("Unknown flag copy action");
+    for (const [action, fields] of Object.entries(flagCopyFields)) {
+      if (
+        includedActions
+          ? !requested.includes(action)
+          : requested.includes(action)
+      )
+        continue;
+      // Reflect preserves the relationship between a field name and its value.
+      for (const field of fields) {
+        if (Object.hasOwn(source, field))
+          Reflect.set(target, field, clone(source[field]));
+        else Reflect.deleteProperty(target, field);
+      }
+    }
+    flag._version += 1;
+    target.version += 1;
+    target.lastModified = FIXED_TIMESTAMP;
+    project.flags[flagKey] = flag;
+    return clone(flag);
+  }
+
+  listDependentFlagsByEnvironment(
+    scope: FlagEnvironmentScope,
+  ): DependentFlagsByEnvironment {
+    const { projectKey, environmentKey, featureFlagKey } = scope;
+    const anchor = this.requireFlag(projectKey, featureFlagKey);
+    flagConfig(anchor, environmentKey);
+    const project = this.requireProject(projectKey);
+    const base = `/api/v2/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}/${encodeURIComponent(featureFlagKey)}`;
+    return {
+      _links: { self: link(`${base}/dependent-flags`) },
+      _site: flagSite(projectKey, environmentKey, featureFlagKey),
+      items: Object.values(project.flags)
+        .filter(
+          (flag) =>
+            flag.key !== featureFlagKey &&
+            dependsOn(flag, environmentKey, featureFlagKey),
+        )
+        .map(({ key, name }) => ({
+          key,
+          name,
+          _links: { self: link(flagApiPath(projectKey, key)) },
+          _site: flagSite(projectKey, environmentKey, key),
+        })),
+    };
+  }
+
+  listDependentFlags(
+    projectKey: string,
+    flagKey: string,
+  ): MultiEnvironmentDependentFlags {
+    this.requireFlag(projectKey, flagKey);
+    const project = this.requireProject(projectKey);
+    const environments = Object.values(project.environments);
+    return {
+      _links: {
+        self: link(`${flagApiPath(projectKey, flagKey)}/dependent-flags`),
+      },
+      _site: flagSite(projectKey, "~", flagKey),
+      items: Object.values(project.flags)
+        .filter((flag) => flag.key !== flagKey)
+        .flatMap((flag) => {
+          const matches = environments
+            .filter(({ key }) => dependsOn(flag, key, flagKey))
+            .map(({ key, name }) => ({
+              key,
+              name,
+              _links: {
+                self: link(
+                  `/api/v2/projects/${encodeURIComponent(projectKey)}/environments/${encodeURIComponent(key)}`,
+                ),
+              },
+              _site: flagSite(projectKey, key, flag.key),
+            }));
+          return matches.length
+            ? [{ key: flag.key, name: flag.name, environments: matches }]
+            : [];
+        }),
+    };
   }
 
   deleteFlag(projectKey: string, flagKey: string): void {
     const project = this.requireProject(projectKey);
     this.requireFlag(projectKey, flagKey);
     delete project.flags[flagKey];
+    project.flagLinks.delete(flagKey);
+    project.flagTriggers.delete(flagKey);
+    project.scheduledChanges.delete(flagKey);
+  }
+
+  listFlagLinks(projectKey: string, flagKey: string): Array<FlagLinkRep> {
+    return clone(
+      this.state.projects[projectKey]?.flagLinks?.get(flagKey) ?? [],
+    );
+  }
+
+  createFlagLink(
+    projectKey: string,
+    flagKey: string,
+    body: flagLinkPost,
+  ): FlagLinkRep {
+    this.requireFlag(projectKey, flagKey);
+    const project = this.requireProject(projectKey);
+    const links = project.flagLinks.get(flagKey) ?? [];
+    const deepLink = requireFlagLinkUrl(body.deepLink);
+    const timestamp = body.timestamp ?? FIXED_TIMESTAMP;
+    if (!Number.isSafeInteger(timestamp) || Math.abs(timestamp) > 8.64e15) {
+      invalid("timestamp must be a valid Unix millisecond value");
+    }
+    if (body.key !== undefined) {
+      requireString(body.key, "key");
+      if (links.some(({ _key }) => _key === body.key)) {
+        invalid(`Flag link key '${body.key}' is already in use`);
+      }
+    }
+
+    let id: string;
+    do {
+      id = this.allocateResourceId();
+    } while (links.some(({ _id }) => _id === id));
+    const iso = new Date(timestamp).toISOString();
+    const record: FlagLinkRep = {
+      _id: id,
+      _links: {
+        flag: link(
+          `/api/v2/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`,
+        ),
+      },
+      _deepLink: deepLink,
+      _createdAt: FIXED_TIMESTAMP,
+      _timestamp: {
+        milliseconds: timestamp,
+        seconds: Math.floor(timestamp / 1000),
+        rfc3339: iso,
+        simple: iso.replace("T", " ").slice(0, 19),
+      },
+      _key: body.key,
+      _integrationKey: body.integrationKey,
+      _metadata: clone(body.metadata),
+      title: body.title,
+      description: body.description,
+    };
+    links.push(record);
+    project.flagLinks.set(flagKey, links);
+    return clone(record);
+  }
+
+  patchFlagLink(
+    projectKey: string,
+    flagKey: string,
+    id: string,
+    patch: Array<PatchOperation>,
+  ): FlagLinkRep {
+    this.requireFlag(projectKey, flagKey);
+    const links = this.requireProject(projectKey).flagLinks.get(flagKey) ?? [];
+    const index = links.findIndex(({ _id }) => _id === id);
+    const current = links[index];
+    if (!current) return notFound("flag link", id);
+    for (const operation of patch) {
+      if (
+        !["title", "description", "_deepLink", "_metadata"].includes(
+          decodePointer(operation.path ?? "")[0] ?? "",
+        )
+      ) {
+        invalid(
+          "Only link title, description, URL, and metadata can be patched",
+        );
+      }
+    }
+    const candidate = applyJsonPatch(current, patch);
+    requireFlagLinkUrl(candidate._deepLink);
+    for (const field of ["title", "description"] as const) {
+      if (candidate[field] === null) delete candidate[field];
+      if (
+        candidate[field] !== undefined &&
+        typeof candidate[field] !== "string"
+      ) {
+        invalid(`${field} must be a string`);
+      }
+    }
+    if (
+      candidate._metadata !== undefined &&
+      (!candidate._metadata ||
+        typeof candidate._metadata !== "object" ||
+        Array.isArray(candidate._metadata) ||
+        Object.values(candidate._metadata).some(
+          (value) => typeof value !== "string",
+        ))
+    ) {
+      invalid("Flag link metadata must contain string values");
+    }
+    links[index] = candidate;
+    return clone(candidate);
+  }
+
+  deleteFlagLink(projectKey: string, flagKey: string, idOrKey: string): void {
+    this.requireFlag(projectKey, flagKey);
+    const links = this.requireProject(projectKey).flagLinks.get(flagKey) ?? [];
+    const byId = links.findIndex(({ _id }) => _id === idOrKey);
+    const index =
+      byId >= 0 ? byId : links.findIndex(({ _key }) => _key === idOrKey);
+    if (index < 0) notFound("flag link", idOrKey);
+    links.splice(index, 1);
+  }
+
+  listFlagTriggers(scope: FlagEnvironmentScope): Array<FlagTrigger> {
+    return clone(Array.from(this.flagTriggersFor(scope).values()));
+  }
+
+  getFlagTrigger(scope: FlagEnvironmentScope, id: string): FlagTrigger {
+    const trigger = this.flagTriggersFor(scope).get(id);
+    return trigger ? clone(trigger) : notFound("flag trigger", id);
+  }
+
+  createFlagTrigger(
+    scope: FlagEnvironmentScope,
+    body: triggerPost,
+  ): FlagTrigger {
+    const triggers = this.flagTriggersFor(scope);
+    const integration = requireString(body?.integrationKey, "integrationKey");
+    const instructions = singleToggleInstruction(
+      body.instructions ?? [{ kind: "turnFlagOn" }],
+    );
+    const id = this.allocateResourceId();
+    const trigger: FlagTrigger = {
+      _id: id,
+      _version: 1,
+      _creationDate: FIXED_TIMESTAMP,
+      _maintainerId: "simulator-member",
+      _integrationKey: integration,
+      _triggerCount: 0,
+      _recentTriggerBodies: [],
+      enabled: true,
+      instructions,
+      triggerURL: simulatorTriggerUrl(id, 1),
+      _links: { self: link(`${flagTriggersPath(scope)}/${id}`) },
+    };
+
+    triggers.set(id, trigger);
+    const flags = this.requireProject(scope.projectKey).flagTriggers;
+    const environments = flags.get(scope.featureFlagKey) ?? new Map();
+    environments.set(scope.environmentKey, triggers);
+    flags.set(scope.featureFlagKey, environments);
+    return clone(trigger);
+  }
+
+  patchFlagTrigger(
+    scope: FlagEnvironmentScope,
+    id: string,
+    body: FlagTriggerInput,
+  ): FlagTrigger {
+    const triggers = this.flagTriggersFor(scope);
+    const trigger = triggers.get(id);
+    if (!trigger) return notFound("flag trigger", id);
+    if (!Array.isArray(body?.instructions) || body.instructions.length === 0) {
+      invalid("At least one trigger instruction is required");
+    }
+
+    const updated = clone(trigger);
+    updated._version += 1;
+    for (const instruction of body.instructions ?? []) {
+      switch (instruction?.kind) {
+        case "replaceTriggerActionInstructions":
+          updated.instructions = singleToggleInstruction(instruction.value);
+          break;
+        case "cycleTriggerUrl":
+          updated.triggerURL = simulatorTriggerUrl(id, updated._version);
+          break;
+        case "enableTrigger":
+          updated.enabled = true;
+          break;
+        case "disableTrigger":
+          updated.enabled = false;
+          break;
+        default:
+          invalid("Unsupported flag trigger instruction");
+      }
+    }
+    triggers.set(id, updated);
+    return clone(updated);
+  }
+
+  deleteFlagTrigger(scope: FlagEnvironmentScope, id: string): void {
+    if (!this.flagTriggersFor(scope).delete(id)) notFound("flag trigger", id);
+  }
+
+  listScheduledChanges(
+    scope: FlagEnvironmentScope,
+  ): Array<FeatureFlagScheduledChange> {
+    return clone(this.scheduledChangesFor(scope)).sort(
+      (a, b) => a.executionDate - b.executionDate,
+    );
+  }
+
+  getScheduledChange(
+    scope: FlagEnvironmentScope,
+    id: string,
+  ): FeatureFlagScheduledChange {
+    const change = this.scheduledChangesFor(scope).find(
+      ({ _id }) => _id === id,
+    );
+    return change ? clone(change) : notFound("scheduled change", id);
+  }
+
+  createScheduledChange(
+    scope: FlagEnvironmentScope,
+    body: PostFlagScheduledChangesInput,
+    ignoreConflicts = false,
+  ): FeatureFlagScheduledChange {
+    const changes = this.scheduledChangesFor(scope);
+    const executionDate = scheduledExecutionDate(body.executionDate);
+    const instructions = singleToggleInstruction(body.instructions);
+    if (
+      !ignoreConflicts &&
+      changes.some((change) => change.executionDate === executionDate)
+    ) {
+      conflict("scheduled change for timestamp", String(executionDate));
+    }
+
+    const id = this.allocateResourceId();
+    const record: FeatureFlagScheduledChange = {
+      _id: id,
+      _creationDate: FIXED_TIMESTAMP,
+      _maintainerId: "simulator-member",
+      _version: 1,
+      executionDate,
+      instructions,
+      _links: { self: link(`${scheduledChangesPath(scope)}/${id}`) },
+    };
+    changes.push(record);
+
+    const schedules = this.requireProject(scope.projectKey).scheduledChanges;
+    const environments = schedules.get(scope.featureFlagKey) ?? new Map();
+    environments.set(scope.environmentKey, changes);
+    schedules.set(scope.featureFlagKey, environments);
+    return clone(record);
+  }
+
+  patchScheduledChange(
+    scope: FlagEnvironmentScope,
+    id: string,
+    body: FlagScheduledChangesInput,
+    ignoreConflicts = false,
+  ): FeatureFlagScheduledChange {
+    const changes = this.scheduledChangesFor(scope);
+    const index = changes.findIndex(({ _id }) => _id === id);
+    const current = changes[index];
+    if (!current) return notFound("scheduled change", id);
+    if (!Array.isArray(body.instructions) || body.instructions.length === 0) {
+      invalid("At least one scheduled change instruction is required");
+    }
+
+    const candidate = clone(current);
+    candidate._version += 1;
+    if (
+      body.instructions.length === 1 &&
+      body.instructions[0]?.kind === "deleteScheduledChange"
+    ) {
+      changes.splice(index, 1);
+      return candidate;
+    }
+    for (const instruction of body.instructions) {
+      switch (instruction?.kind) {
+        case "replaceScheduledChangesInstructions":
+          candidate.instructions = singleToggleInstruction(instruction.value);
+          break;
+        case "updateScheduledChangesExecutionDate":
+          candidate.executionDate = scheduledExecutionDate(instruction.value);
+          break;
+        default:
+          invalid("Unsupported scheduled change instruction");
+      }
+    }
+
+    if (
+      !ignoreConflicts &&
+      changes.some(
+        (change) =>
+          change._id !== id && change.executionDate === candidate.executionDate,
+      )
+    ) {
+      conflict(
+        "scheduled change for timestamp",
+        String(candidate.executionDate),
+      );
+    }
+    changes[index] = candidate;
+    return clone(candidate);
+  }
+
+  deleteScheduledChange(scope: FlagEnvironmentScope, id: string): void {
+    const changes = this.scheduledChangesFor(scope);
+    const index = changes.findIndex(({ _id }) => _id === id);
+    if (index < 0) notFound("scheduled change", id);
+    changes.splice(index, 1);
+  }
+
+  applyScheduledChangesThrough(timestamp: number): void {
+    for (const [projectKey, project] of Object.entries(this.state.projects)) {
+      for (const [featureFlagKey, environments] of project.scheduledChanges) {
+        for (const [environmentKey, changes] of environments) {
+          changes.sort((a, b) => a.executionDate - b.executionDate);
+          while (changes[0] && changes[0].executionDate <= timestamp) {
+            const change = changes[0];
+            this.patchFlag(projectKey, featureFlagKey, {
+              environmentKey,
+              instructions: singleToggleInstruction(change.instructions),
+            });
+            changes.shift();
+          }
+        }
+      }
+    }
   }
 
   listSegments(projectKey: string, environmentKey: string): Array<UserSegment> {
@@ -1001,6 +1803,34 @@ export class Context {
         ]),
       ),
     });
+  }
+
+  private allocateResourceId(): string {
+    return (this.state.nextResourceId++).toString(16).padStart(24, "0");
+  }
+
+  private flagTriggersFor(
+    scope: FlagEnvironmentScope,
+  ): Map<string, FlagTrigger> {
+    const flag = this.requireFlag(scope.projectKey, scope.featureFlagKey);
+    flagConfig(flag, scope.environmentKey);
+    return (
+      this.requireProject(scope.projectKey)
+        .flagTriggers.get(scope.featureFlagKey)
+        ?.get(scope.environmentKey) ?? new Map()
+    );
+  }
+
+  private scheduledChangesFor(
+    scope: FlagEnvironmentScope,
+  ): Array<FeatureFlagScheduledChange> {
+    const flag = this.requireFlag(scope.projectKey, scope.featureFlagKey);
+    flagConfig(flag, scope.environmentKey);
+    return (
+      this.requireProject(scope.projectKey)
+        .scheduledChanges.get(scope.featureFlagKey)
+        ?.get(scope.environmentKey) ?? []
+    );
   }
 
   private requireProject(key: string): ProjectState {
