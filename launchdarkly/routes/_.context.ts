@@ -1,3 +1,7 @@
+import type { RootResponse } from "../types/components/schemas/RootResponse.js";
+import type { VersionsRep } from "../types/components/schemas/VersionsRep.js";
+import type { ipList } from "../types/components/schemas/ipList.js";
+import openapi from "../openapi.json" with { type: "json" };
 import type { Context$ } from "../types/_.context.js";
 import type { FlagCopyConfigPost } from "../types/components/schemas/FlagCopyConfigPost.js";
 import type { DependentFlagsByEnvironment } from "../types/components/schemas/DependentFlagsByEnvironment.js";
@@ -703,6 +707,47 @@ export class Context {
 
   isAuthorized(token: unknown): boolean {
     return token === SIMULATOR_TOKEN;
+  }
+
+  apiRoot(): RootResponse {
+    const categories = Object.keys(openapi.paths).flatMap((path) => {
+      const category = path.split("/")[3];
+      return category && !category.includes("{") ? [category] : [];
+    });
+    return {
+      links: Object.fromEntries([
+        ["self", link("/api/v2")],
+        ...Array.from(new Set(categories), (category) => [
+          category,
+          link(`/api/v2/${category}`),
+        ]),
+      ]),
+    };
+  }
+
+  apiOpenApi(): object {
+    return openapi;
+  }
+
+  apiVersions(requestedVersion?: string): VersionsRep {
+    const latestVersion = 20240415;
+    const validVersions = [20220603, latestVersion];
+    const requested = Number(requestedVersion);
+    return {
+      validVersions,
+      latestVersion,
+      currentVersion: validVersions.includes(requested)
+        ? requested
+        : latestVersion,
+      beta: requestedVersion === "beta",
+    };
+  }
+
+  apiIpList(): ipList {
+    return {
+      addresses: ["192.0.2.0/24"],
+      outboundAddresses: ["198.51.100.0/24"],
+    };
   }
 
   listProjects(): Array<Project> {

@@ -393,3 +393,16 @@ test("flag copy enforces environment versions and copies only selected fields", 
   });
   assert.equal(value.getFlag(project, key)._version, copied._version);
 });
+
+test("version discovery uses the pinned release and negotiates request version metadata", () => {
+  const value = context();
+  assert.deepEqual(value.apiVersions(), {
+    validVersions: [20220603, 20240415],
+    latestVersion: 20240415,
+    currentVersion: 20240415,
+    beta: false,
+  });
+  assert.equal(value.apiVersions("20220603").currentVersion, 20220603);
+  assert.equal(value.apiVersions("beta").beta, true);
+  assert.equal(value.apiVersions("20191212").currentVersion, 20240415);
+});

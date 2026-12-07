@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import net from "node:net";
 import test from "node:test";
 
@@ -442,4 +443,37 @@ test("flag copy and prerequisite queries agree across environments", async () =>
     ),
     [["semantic-search", ["production", "test"]]],
   );
+});
+
+test("API discovery returns local links, the pinned contract, and synthetic IP ranges", async () => {
+  const root = await request("/api/v2");
+  assert.equal(root.status, 200);
+  const discovery = (await root.json()) as {
+    links: { projects: { href: string } };
+  };
+  assert.equal(discovery.links.projects.href, "/api/v2/projects");
+
+  const spec = await request("/api/v2/openapi.json");
+  assert.equal(spec.status, 200);
+  assert.match(spec.headers.get("content-type") ?? "", /^application\/json/);
+  const expected = JSON.parse(await readFile(openApiPath, "utf8")) as object;
+  assert.deepEqual(await spec.json(), expected);
+
+  const versions = await request("/api/v2/versions", {
+    headers: { "LD-API-Version": "beta" },
+  });
+  assert.equal(versions.status, 200);
+  assert.deepEqual(await versions.json(), {
+    validVersions: [20220603, 20240415],
+    latestVersion: 20240415,
+    currentVersion: 20240415,
+    beta: true,
+  });
+
+  const ips = await request("/api/v2/public-ip-list");
+  assert.equal(ips.status, 200);
+  assert.deepEqual(await ips.json(), {
+    addresses: ["192.0.2.0/24"],
+    outboundAddresses: ["198.51.100.0/24"],
+  });
 });
