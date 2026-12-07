@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import test from "node:test";
 
+import type { FeatureFlagScheduledChange } from "../types/components/schemas/FeatureFlagScheduledChange.js";
 import type { FlagLinkRep } from "../types/components/schemas/FlagLinkRep.js";
 import type { FlagLinkCollectionRep } from "../types/components/schemas/FlagLinkCollectionRep.js";
 import { fileURLToPath } from "node:url";
@@ -255,6 +256,70 @@ test("clients can create, update, list, and delete links attached to a flag", as
   );
   assert.deepEqual(
     ((await (await request(path)).json()) as FlagLinkCollectionRep).items,
+    [],
+  );
+});
+
+test("scheduled changes have a persistent environment-scoped HTTP lifecycle", async () => {
+  context.reset();
+  context.createProject({ key: "release", name: "Release" });
+  context.createFlag("release", { key: "new-flow", name: "New flow" });
+  const path =
+    "/api/v2/projects/release/flags/new-flow/environments/production/scheduled-changes";
+  const create = await request(path, {
+    method: "POST",
+    body: JSON.stringify({
+      executionDate: 1_800_000_000_000,
+      instructions: [{ kind: "turnFlagOn" }],
+    }),
+  });
+  assert.equal(create.status, 201);
+  const created = (await create.json()) as FeatureFlagScheduledChange;
+  assert.equal(created.executionDate, 1_800_000_000_000);
+  const detailPath = `${path}/${created._id}`;
+
+  const updated = await request(detailPath, {
+    method: "PATCH",
+    headers: {
+      "content-type":
+        "application/json; domain-model=launchdarkly.semanticpatch",
+    },
+    body: JSON.stringify({
+      instructions: [
+        {
+          kind: "replaceScheduledChangesInstructions",
+          value: [{ kind: "turnFlagOff" }],
+        },
+      ],
+    }),
+  });
+  assert.equal(updated.status, 200);
+  const loaded = await request(detailPath);
+  assert.equal(loaded.status, 200);
+  const change = (await loaded.json()) as FeatureFlagScheduledChange;
+  assert.equal(change._version, 2);
+  assert.deepEqual(change.instructions, [{ kind: "turnFlagOff" }]);
+  const listed = await request(path);
+  assert.equal(listed.status, 200);
+  assert.deepEqual(
+    (
+      (await listed.json()) as { items: Array<FeatureFlagScheduledChange> }
+    ).items.map(({ _id }) => _id),
+    [created._id],
+  );
+
+  const removed = await request(detailPath, { method: "DELETE" });
+  assert.equal(removed.status, 204);
+  assert.equal(await removed.text(), "");
+  const missing = await request(detailPath);
+  assert.equal(missing.status, 404);
+  assert.equal(((await missing.json()) as { code: string }).code, "not_found");
+  assert.deepEqual(
+    context.listScheduledChanges({
+      projectKey: "release",
+      featureFlagKey: "new-flow",
+      environmentKey: "production",
+    }),
     [],
   );
 });

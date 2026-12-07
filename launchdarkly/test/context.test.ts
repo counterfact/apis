@@ -243,3 +243,67 @@ test("flag links are isolated by flag and discarded when their flag is deleted",
     [],
   );
 });
+
+test("scheduled flag changes run in order and are removed after applying", async () => {
+  const value = await baseline();
+  const scope = {
+    projectKey: "commerce-platform",
+    featureFlagKey: "search-v2",
+    environmentKey: "staging",
+  };
+  const first = value.createScheduledChange(scope, {
+    executionDate: 1_800_000_000_000,
+    instructions: [{ kind: "turnFlagOn" }],
+  });
+  assert.throws(
+    () =>
+      value.createScheduledChange(scope, {
+        executionDate: first.executionDate,
+        instructions: [{ kind: "turnFlagOff" }],
+      }),
+    { status: 409 },
+  );
+  const next = value.createScheduledChange(scope, {
+    executionDate: first.executionDate + 1000,
+    instructions: [{ kind: "turnFlagOff" }],
+  });
+  assert.throws(
+    () =>
+      value.patchScheduledChange(scope, next._id, {
+        instructions: [
+          {
+            kind: "updateScheduledChangesExecutionDate",
+            value: first.executionDate + 500,
+          },
+          { kind: "unknownInstruction" },
+        ],
+      }),
+    { status: 400 },
+  );
+  assert.equal(
+    value.getScheduledChange(scope, next._id).executionDate,
+    next.executionDate,
+  );
+
+  value.applyScheduledChangesThrough(first.executionDate);
+  assert.deepEqual(
+    value.listScheduledChanges(scope).map(({ _id }) => _id),
+    [next._id],
+  );
+  assert.equal(
+    (
+      value.getFlag(scope.projectKey, scope.featureFlagKey).environments
+        .staging as FlagEnvironmentConfig
+    ).on,
+    true,
+  );
+  value.applyScheduledChangesThrough(next.executionDate);
+  assert.deepEqual(value.listScheduledChanges(scope), []);
+  assert.equal(
+    (
+      value.getFlag(scope.projectKey, scope.featureFlagKey).environments
+        .staging as FlagEnvironmentConfig
+    ).on,
+    false,
+  );
+});

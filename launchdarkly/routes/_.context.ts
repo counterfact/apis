@@ -2,6 +2,9 @@ import type { Context$ } from "../types/_.context.js";
 import type { Environment } from "../types/components/schemas/Environment.js";
 import type { EnvironmentPost } from "../types/components/schemas/EnvironmentPost.js";
 import type { FeatureFlag } from "../types/components/schemas/FeatureFlag.js";
+import type { FeatureFlagScheduledChange } from "../types/components/schemas/FeatureFlagScheduledChange.js";
+import type { FlagScheduledChangesInput } from "../types/components/schemas/FlagScheduledChangesInput.js";
+import type { PostFlagScheduledChangesInput } from "../types/components/schemas/PostFlagScheduledChangesInput.js";
 import type { FeatureFlagBody } from "../types/components/schemas/FeatureFlagBody.js";
 import type { FeatureFlagStatusAcrossEnvironments } from "../types/components/schemas/FeatureFlagStatusAcrossEnvironments.js";
 import type { flagLinkPost } from "../types/components/schemas/flagLinkPost.js";
@@ -114,19 +117,27 @@ export type FlagEnvironmentConfig = {
   [key: string]: unknown;
 };
 
+export type FlagEnvironmentScope = {
+  projectKey: string;
+  featureFlagKey: string;
+  environmentKey: string;
+};
+
 export type ProjectState = {
   project: Project;
   environments: Record<string, Environment>;
   flags: Record<string, FeatureFlag>;
   flagLinks: Map<string, Array<FlagLinkRep>>;
+  scheduledChanges: Map<string, Map<string, Array<FeatureFlagScheduledChange>>>;
   segments: Record<string, Record<string, UserSegment>>;
 };
 
 export type SimulatorState = {
   projects: Record<string, ProjectState>;
+  nextResourceId: number;
 };
 
-const emptyState = (): SimulatorState => ({ projects: {} });
+const emptyState = (): SimulatorState => ({ projects: {}, nextResourceId: 1 });
 const link = (href: string) => ({ href, type: "application/json" });
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -612,9 +623,37 @@ function createFlagEnvironment(
   };
 }
 
+export function scheduledChangesPath(scope: FlagEnvironmentScope): string {
+  const project = encodeURIComponent(scope.projectKey);
+  const flag = encodeURIComponent(scope.featureFlagKey);
+  const environment = encodeURIComponent(scope.environmentKey);
+  return `/api/v2/projects/${project}/flags/${flag}/environments/${environment}/scheduled-changes`;
+}
+
+function scheduledExecutionDate(timestamp: unknown): number {
+  if (
+    typeof timestamp !== "number" ||
+    !Number.isSafeInteger(timestamp) ||
+    timestamp <= 0
+  ) {
+    return invalid("executionDate must be a positive Unix millisecond value");
+  }
+  return timestamp;
+}
+
+function scheduledFlagInstructions(value: unknown): Array<SemanticInstruction> {
+  const kind =
+    Array.isArray(value) && value.length === 1 ? value[0]?.kind : undefined;
+  if (kind !== "turnFlagOn" && kind !== "turnFlagOff") {
+    return invalid(
+      "A scheduled change requires exactly one turnFlagOn or turnFlagOff instruction",
+    );
+  }
+  return [{ kind }];
+}
+
 export class Context {
   public state: SimulatorState = emptyState();
-  private nextFlagLinkId = 1;
 
   constructor($: Context$) {
     void $;
@@ -622,7 +661,6 @@ export class Context {
 
   reset(nextState: SimulatorState = emptyState()): void {
     this.state = clone(nextState);
-    if (Object.keys(nextState.projects).length === 0) this.nextFlagLinkId = 1;
   }
 
   isAuthorized(token: unknown): boolean {
@@ -666,6 +704,7 @@ export class Context {
       environments: {},
       flags: {},
       flagLinks: new Map(),
+      scheduledChanges: new Map(),
       segments: {},
     };
     this.state.projects[body.key] = projectState;
@@ -763,6 +802,8 @@ export class Context {
       invalid("The last environment cannot be deleted");
     delete project.environments[environmentKey];
     delete project.segments[environmentKey];
+    for (const changes of project.scheduledChanges.values())
+      changes.delete(environmentKey);
     for (const flag of Object.values(project.flags)) {
       delete flag.environments[environmentKey];
       flag._version += 1;
@@ -895,6 +936,7 @@ export class Context {
     this.requireFlag(projectKey, flagKey);
     delete project.flags[flagKey];
     project.flagLinks.delete(flagKey);
+    project.scheduledChanges.delete(flagKey);
   }
 
   listFlagLinks(projectKey: string, flagKey: string): Array<FlagLinkRep> {
@@ -925,7 +967,7 @@ export class Context {
 
     let id: string;
     do {
-      id = (this.nextFlagLinkId++).toString(16).padStart(24, "0");
+      id = this.allocateResourceId();
     } while (links.some(({ _id }) => _id === id));
     const iso = new Date(timestamp).toISOString();
     const record: FlagLinkRep = {
@@ -1010,6 +1052,135 @@ export class Context {
       byId >= 0 ? byId : links.findIndex(({ _key }) => _key === idOrKey);
     if (index < 0) notFound("flag link", idOrKey);
     links.splice(index, 1);
+  }
+
+  listScheduledChanges(
+    scope: FlagEnvironmentScope,
+  ): Array<FeatureFlagScheduledChange> {
+    return clone(this.scheduledChangesFor(scope)).sort(
+      (a, b) => a.executionDate - b.executionDate,
+    );
+  }
+
+  getScheduledChange(
+    scope: FlagEnvironmentScope,
+    id: string,
+  ): FeatureFlagScheduledChange {
+    const change = this.scheduledChangesFor(scope).find(
+      ({ _id }) => _id === id,
+    );
+    return change ? clone(change) : notFound("scheduled change", id);
+  }
+
+  createScheduledChange(
+    scope: FlagEnvironmentScope,
+    body: PostFlagScheduledChangesInput,
+    ignoreConflicts = false,
+  ): FeatureFlagScheduledChange {
+    const changes = this.scheduledChangesFor(scope);
+    const executionDate = scheduledExecutionDate(body.executionDate);
+    const instructions = scheduledFlagInstructions(body.instructions);
+    if (
+      !ignoreConflicts &&
+      changes.some((change) => change.executionDate === executionDate)
+    ) {
+      conflict("scheduled change for timestamp", String(executionDate));
+    }
+
+    const id = this.allocateResourceId();
+    const record: FeatureFlagScheduledChange = {
+      _id: id,
+      _creationDate: FIXED_TIMESTAMP,
+      _maintainerId: "simulator-member",
+      _version: 1,
+      executionDate,
+      instructions,
+      _links: { self: link(`${scheduledChangesPath(scope)}/${id}`) },
+    };
+    changes.push(record);
+
+    const schedules = this.requireProject(scope.projectKey).scheduledChanges;
+    const environments = schedules.get(scope.featureFlagKey) ?? new Map();
+    environments.set(scope.environmentKey, changes);
+    schedules.set(scope.featureFlagKey, environments);
+    return clone(record);
+  }
+
+  patchScheduledChange(
+    scope: FlagEnvironmentScope,
+    id: string,
+    body: FlagScheduledChangesInput,
+    ignoreConflicts = false,
+  ): FeatureFlagScheduledChange {
+    const changes = this.scheduledChangesFor(scope);
+    const index = changes.findIndex(({ _id }) => _id === id);
+    const current = changes[index];
+    if (!current) return notFound("scheduled change", id);
+    if (!Array.isArray(body.instructions) || body.instructions.length === 0) {
+      invalid("At least one scheduled change instruction is required");
+    }
+
+    const candidate = clone(current);
+    candidate._version += 1;
+    if (
+      body.instructions.length === 1 &&
+      body.instructions[0]?.kind === "deleteScheduledChange"
+    ) {
+      changes.splice(index, 1);
+      return candidate;
+    }
+    for (const instruction of body.instructions) {
+      switch (instruction?.kind) {
+        case "replaceScheduledChangesInstructions":
+          candidate.instructions = scheduledFlagInstructions(instruction.value);
+          break;
+        case "updateScheduledChangesExecutionDate":
+          candidate.executionDate = scheduledExecutionDate(instruction.value);
+          break;
+        default:
+          invalid("Unsupported scheduled change instruction");
+      }
+    }
+
+    if (
+      !ignoreConflicts &&
+      changes.some(
+        (change) =>
+          change._id !== id && change.executionDate === candidate.executionDate,
+      )
+    ) {
+      conflict(
+        "scheduled change for timestamp",
+        String(candidate.executionDate),
+      );
+    }
+    changes[index] = candidate;
+    return clone(candidate);
+  }
+
+  deleteScheduledChange(scope: FlagEnvironmentScope, id: string): void {
+    const changes = this.scheduledChangesFor(scope);
+    const index = changes.findIndex(({ _id }) => _id === id);
+    if (index < 0) notFound("scheduled change", id);
+    changes.splice(index, 1);
+  }
+
+  applyScheduledChangesThrough(timestamp: number): void {
+    for (const [projectKey, project] of Object.entries(this.state.projects)) {
+      for (const [featureFlagKey, environments] of project.scheduledChanges) {
+        for (const [environmentKey, changes] of environments) {
+          changes.sort((a, b) => a.executionDate - b.executionDate);
+          while (changes[0] && changes[0].executionDate <= timestamp) {
+            const change = changes[0];
+            this.patchFlag(projectKey, featureFlagKey, {
+              environmentKey,
+              instructions: scheduledFlagInstructions(change.instructions),
+            });
+            changes.shift();
+          }
+        }
+      }
+    }
   }
 
   listSegments(projectKey: string, environmentKey: string): Array<UserSegment> {
@@ -1144,6 +1315,22 @@ export class Context {
         ]),
       ),
     });
+  }
+
+  private allocateResourceId(): string {
+    return (this.state.nextResourceId++).toString(16).padStart(24, "0");
+  }
+
+  private scheduledChangesFor(
+    scope: FlagEnvironmentScope,
+  ): Array<FeatureFlagScheduledChange> {
+    const flag = this.requireFlag(scope.projectKey, scope.featureFlagKey);
+    flagConfig(flag, scope.environmentKey);
+    return (
+      this.requireProject(scope.projectKey)
+        .scheduledChanges.get(scope.featureFlagKey)
+        ?.get(scope.environmentKey) ?? []
+    );
   }
 
   private requireProject(key: string): ProjectState {

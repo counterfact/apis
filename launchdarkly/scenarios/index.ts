@@ -347,3 +347,8 @@ export const archivedFlag: Scenario = ($) => {
 };
 
 export const startup: Scenario = ($) => reset($);
+
+/** Deterministically execute all currently queued flag changes in date order. */
+export const applyScheduledChanges: Scenario = ($) => {
+  $.context.applyScheduledChangesThrough(Number.MAX_SAFE_INTEGER);
+};
