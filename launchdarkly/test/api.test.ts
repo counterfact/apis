@@ -477,3 +477,39 @@ test("API discovery returns local links, the pinned contract, and synthetic IP r
     outboundAddresses: ["198.51.100.0/24"],
   });
 });
+
+test("HTTP tag discovery reflects flag creation and validates resource kinds", async () => {
+  context.reset();
+  context.createProject({
+    key: "support",
+    name: "Support",
+    tags: ["support-web"],
+  });
+  const before = await request("/api/v2/tags?kind=flag&pre=support-");
+  assert.equal(before.status, 200);
+  assert.deepEqual(((await before.json()) as { items: string[] }).items, []);
+
+  const created = await request("/api/v2/flags/support", {
+    method: "POST",
+    body: JSON.stringify({
+      key: "new-inbox",
+      name: "New inbox",
+      tags: ["support-agent", "support-mobile"],
+    }),
+  });
+  assert.equal(created.status, 201);
+  const list = await request("/api/v2/tags?kind=flag&pre=support-");
+  assert.equal(list.status, 200);
+  const collection = (await list.json()) as {
+    items: string[];
+    totalCount: number;
+  };
+  assert.deepEqual(collection.items, ["support-agent", "support-mobile"]);
+  assert.equal(collection.totalCount, 2);
+  const invalid = await request("/api/v2/tags?kind=not-a-resource");
+  assert.equal(invalid.status, 400);
+  assert.equal(
+    ((await invalid.json()) as { code: string }).code,
+    "invalid_request",
+  );
+});

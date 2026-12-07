@@ -1,5 +1,6 @@
 import type { RootResponse } from "../types/components/schemas/RootResponse.js";
 import type { VersionsRep } from "../types/components/schemas/VersionsRep.js";
+import type { TagCollection } from "../types/components/schemas/TagCollection.js";
 import type { ipList } from "../types/components/schemas/ipList.js";
 import openapi from "../openapi.json" with { type: "json" };
 import type { Context$ } from "../types/_.context.js";
@@ -747,6 +748,45 @@ export class Context {
     return {
       addresses: ["192.0.2.0/24"],
       outboundAddresses: ["198.51.100.0/24"],
+    };
+  }
+
+  listTags({
+    kind,
+    pre = "",
+    archived = false,
+  }: { kind?: string; pre?: string; archived?: boolean } = {}): TagCollection {
+    const kinds = ["project", "environment", "flag", "segment"];
+    if (kind !== undefined && !kinds.includes(kind))
+      invalid("Unknown tag resource kind");
+    const tags = new Set<string>();
+    const collect = (records: Iterable<{ tags: Array<string> }>) => {
+      for (const record of records) {
+        for (const tag of record.tags) {
+          if (tag.startsWith(pre)) tags.add(tag);
+        }
+      }
+    };
+    for (const project of Object.values(this.state.projects)) {
+      if (!kind || kind === "project") collect([project.project]);
+      if (!kind || kind === "environment")
+        collect(Object.values(project.environments));
+      if (!kind || kind === "flag") {
+        collect(
+          Object.values(project.flags).filter(
+            (flag) => archived || !flag.archived,
+          ),
+        );
+      }
+      if (!kind || kind === "segment") {
+        for (const segments of Object.values(project.segments))
+          collect(Object.values(segments));
+      }
+    }
+    return {
+      items: Array.from(tags).sort(),
+      totalCount: tags.size,
+      _links: { self: link("/api/v2/tags") },
     };
   }
 

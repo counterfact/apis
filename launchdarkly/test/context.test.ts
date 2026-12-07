@@ -406,3 +406,36 @@ test("version discovery uses the pinned release and negotiates request version m
   assert.equal(value.apiVersions("beta").beta, true);
   assert.equal(value.apiVersions("20191212").currentVersion, 20240415);
 });
+
+test("tag discovery reflects current state and filters archived flags", async () => {
+  const value = await baseline();
+  const project = "commerce-platform";
+  value.createFlag(project, {
+    key: "tagged",
+    name: "Tagged",
+    tags: ["temporary-tag", "temporary-tag"],
+  });
+  assert.deepEqual(value.listTags({ kind: "flag", pre: "temporary-" }).items, [
+    "temporary-tag",
+  ]);
+  value.patchFlag(project, "tagged", {
+    instructions: [{ kind: "archiveFlag" }],
+  });
+  assert.deepEqual(
+    value.listTags({ kind: "flag", pre: "temporary-" }).items,
+    [],
+  );
+  assert.deepEqual(
+    value.listTags({ kind: "flag", pre: "temporary-", archived: true }).items,
+    ["temporary-tag"],
+  );
+  assert.deepEqual(
+    value.listTags({ kind: "project", pre: "temporary-" }).items,
+    [],
+  );
+  value.deleteFlag(project, "tagged");
+  assert.deepEqual(
+    value.listTags({ pre: "temporary-", archived: true }).items,
+    [],
+  );
+});
