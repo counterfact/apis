@@ -3,6 +3,7 @@ import net from "node:net";
 import test from "node:test";
 
 import type { FeatureFlagScheduledChange } from "../types/components/schemas/FeatureFlagScheduledChange.js";
+import type { upsertPayloadRep } from "../types/components/schemas/upsertPayloadRep.js";
 import type { FlagLinkRep } from "../types/components/schemas/FlagLinkRep.js";
 import type { FlagLinkCollectionRep } from "../types/components/schemas/FlagLinkCollectionRep.js";
 import { fileURLToPath } from "node:url";
@@ -322,4 +323,62 @@ test("scheduled changes have a persistent environment-scoped HTTP lifecycle", as
     }),
     [],
   );
+});
+
+test("project flag defaults can be read, replaced, and atomically patched", async () => {
+  context.reset();
+  context.createProject({ key: "payments", name: "Payments" });
+  const path = "/api/v2/projects/payments/flag-defaults";
+  const initial = await request(path);
+  assert.equal(initial.status, 200);
+  const original = (await initial.json()) as upsertPayloadRep;
+  assert.deepEqual(original.tags, []);
+  const put = await request(path, {
+    method: "PUT",
+    body: JSON.stringify({
+      ...original,
+      tags: ["billing"],
+      temporary: false,
+    }),
+  });
+  assert.equal(put.status, 200);
+  assert.deepEqual(((await put.json()) as upsertPayloadRep).tags, ["billing"]);
+
+  const bad = await request(path, {
+    method: "PATCH",
+    body: JSON.stringify([
+      { op: "replace", path: "/tags", value: [] },
+      { op: "replace", path: "/booleanDefaults/onVariation", value: 2 },
+    ]),
+  });
+  assert.equal(bad.status, 400);
+  assert.equal(
+    ((await bad.json()) as { code: string }).code,
+    "invalid_request",
+  );
+  const patch = await request(path, {
+    method: "PATCH",
+    body: JSON.stringify([
+      { op: "add", path: "/tags/-", value: "customer-facing" },
+    ]),
+  });
+  assert.equal(patch.status, 200);
+  assert.deepEqual(((await patch.json()) as upsertPayloadRep).tags, [
+    "billing",
+    "customer-facing",
+  ]);
+  const flag = await request("/api/v2/flags/payments", {
+    method: "POST",
+    body: JSON.stringify({
+      key: "settlement-status",
+      name: "Settlement status",
+    }),
+  });
+  assert.equal(flag.status, 201);
+  const created = (await flag.json()) as {
+    temporary: boolean;
+    tags: Array<string>;
+  };
+  assert.equal(created.temporary, false);
+  assert.deepEqual(created.tags, ["billing", "customer-facing"]);
 });

@@ -1,4 +1,7 @@
 import type { Context$ } from "../types/_.context.js";
+import type { Defaults } from "../types/components/schemas/Defaults.js";
+import type { UpsertFlagDefaultsPayload } from "../types/components/schemas/UpsertFlagDefaultsPayload.js";
+import type { upsertPayloadRep } from "../types/components/schemas/upsertPayloadRep.js";
 import type { Environment } from "../types/components/schemas/Environment.js";
 import type { EnvironmentPost } from "../types/components/schemas/EnvironmentPost.js";
 import type { FeatureFlag } from "../types/components/schemas/FeatureFlag.js";
@@ -125,6 +128,7 @@ export type FlagEnvironmentScope = {
 
 export type ProjectState = {
   project: Project;
+  flagDefaults?: UpsertFlagDefaultsPayload;
   environments: Record<string, Environment>;
   flags: Record<string, FeatureFlag>;
   flagLinks: Map<string, Array<FlagLinkRep>>;
@@ -602,7 +606,7 @@ function createEnvironmentRecord(
 function createFlagEnvironment(
   environment: Environment,
   flagKey: string,
-  offVariation: number,
+  defaults: Defaults,
 ): FlagEnvironmentConfig {
   return {
     _environmentName: environment.name,
@@ -616,8 +620,8 @@ function createFlagEnvironment(
     contextTargets: [],
     rules: [],
     prerequisites: [],
-    fallthrough: { variation: 0 },
-    offVariation,
+    fallthrough: { variation: defaults.onVariation },
+    offVariation: defaults.offVariation,
     trackEvents: false,
     trackEventsFallthrough: false,
   };
@@ -744,6 +748,102 @@ export class Context {
     delete this.state.projects[key];
   }
 
+  getFlagDefaults(projectKey: string): upsertPayloadRep {
+    const project = this.requireProject(projectKey);
+    const defaults = project.flagDefaults ?? {
+      tags: [],
+      temporary: true,
+      booleanDefaults: {
+        trueDisplayName: "True",
+        falseDisplayName: "False",
+        trueDescription: "",
+        falseDescription: "",
+        onVariation: 0,
+        offVariation: 1,
+      },
+      defaultClientSideAvailability: {
+        usingMobileKey:
+          project.project.defaultClientSideAvailability?.usingMobileKey ??
+          false,
+        usingEnvironmentId:
+          project.project.defaultClientSideAvailability?.usingEnvironmentId ??
+          false,
+      },
+    };
+    return {
+      ...clone(defaults),
+      _links: {
+        self: link(
+          `/api/v2/projects/${encodeURIComponent(projectKey)}/flag-defaults`,
+        ),
+      },
+    };
+  }
+
+  putFlagDefaults(
+    projectKey: string,
+    body: UpsertFlagDefaultsPayload,
+  ): upsertPayloadRep {
+    const project = this.requireProject(projectKey);
+    if (!body || typeof body !== "object")
+      return invalid("Flag defaults must be an object");
+    const { tags, temporary, booleanDefaults, defaultClientSideAvailability } =
+      body;
+    requireStringArray(tags, "tags");
+    if (typeof temporary !== "boolean") invalid("temporary must be a boolean");
+    if (
+      !defaultClientSideAvailability ||
+      typeof defaultClientSideAvailability.usingMobileKey !== "boolean" ||
+      typeof defaultClientSideAvailability.usingEnvironmentId !== "boolean"
+    ) {
+      invalid(
+        "defaultClientSideAvailability must provide both SDK availability booleans",
+      );
+    }
+    if (
+      !booleanDefaults ||
+      (
+        [
+          "trueDisplayName",
+          "falseDisplayName",
+          "trueDescription",
+          "falseDescription",
+        ] as const
+      ).some((key) => typeof booleanDefaults[key] !== "string") ||
+      ![0, 1].includes(booleanDefaults.onVariation) ||
+      ![0, 1].includes(booleanDefaults.offVariation)
+    ) {
+      invalid(
+        "booleanDefaults must specify variation labels, descriptions, and indices 0 or 1",
+      );
+    }
+    project.flagDefaults = clone({
+      tags,
+      temporary,
+      booleanDefaults,
+      defaultClientSideAvailability,
+    });
+    return this.getFlagDefaults(projectKey);
+  }
+
+  patchFlagDefaults(
+    projectKey: string,
+    input: Array<PatchOperation> | MergePatchInput["merge"],
+  ): upsertPayloadRep {
+    const { tags, temporary, booleanDefaults, defaultClientSideAvailability } =
+      this.getFlagDefaults(projectKey);
+    const current = {
+      tags,
+      temporary,
+      booleanDefaults,
+      defaultClientSideAvailability,
+    };
+    const candidate = Array.isArray(input)
+      ? applyJsonPatch(current, input)
+      : (applyMergePatch(current, input) as UpsertFlagDefaultsPayload);
+    return this.putFlagDefaults(projectKey, candidate);
+  }
+
   listEnvironments(projectKey: string): Array<Environment> {
     return clone(Object.values(this.requireProject(projectKey).environments));
   }
@@ -768,7 +868,10 @@ export class Context {
       flag.environments[body.key] = createFlagEnvironment(
         environment,
         flag.key,
-        Math.max(flag.variations.length - 1, 0),
+        flag.defaults ?? {
+          onVariation: 0,
+          offVariation: flag.variations.length - 1,
+        },
       );
       flag._version += 1;
     }
@@ -823,49 +926,69 @@ export class Context {
     requireString(body.key, "key");
     requireString(body.name, "name");
     if (project.flags[body.key]) conflict("feature flag", body.key);
-    const variations = clone(
-      body.variations ?? [{ value: true }, { value: false }],
-    ).map((variation, index) => ({
-      ...variation,
-      _id: variation._id ?? `${body.key}-variation-${index}`,
-    }));
+    const projectDefaults = project.flagDefaults;
+    const booleanDefaults = projectDefaults?.booleanDefaults;
+    const defaultVariations = booleanDefaults
+      ? [
+          {
+            value: true,
+            name: booleanDefaults.trueDisplayName,
+            description: booleanDefaults.trueDescription,
+          },
+          {
+            value: false,
+            name: booleanDefaults.falseDisplayName,
+            description: booleanDefaults.falseDescription,
+          },
+        ]
+      : [{ value: true }, { value: false }];
+    const variations = clone(body.variations ?? defaultVariations).map(
+      (variation, index) => ({
+        ...variation,
+        _id:
+          ("_id" in variation ? variation._id : undefined) ??
+          `${body.key}-variation-${index}`,
+      }),
+    );
+    const boolean =
+      variations.length === 2 &&
+      variations[0]?.value === true &&
+      variations[1]?.value === false;
+    const defaultIndices = boolean ? booleanDefaults : undefined;
     const defaults = body.defaults ?? {
-      onVariation: 0,
-      offVariation: variations.length - 1,
+      onVariation: defaultIndices?.onVariation ?? 0,
+      offVariation: defaultIndices?.offVariation ?? variations.length - 1,
     };
+    for (const index of [defaults.onVariation, defaults.offVariation]) {
+      if (!Number.isInteger(index) || index < 0 || index >= variations.length) {
+        invalid("Default variation indices must refer to existing variations");
+      }
+    }
     const environments = Object.fromEntries(
       Object.values(project.environments).map((environment) => [
         environment.key,
-        createFlagEnvironment(
-          environment,
-          body.key,
-          defaults.offVariation ?? variations.length - 1,
-        ),
+        createFlagEnvironment(environment, body.key, defaults),
       ]),
     );
     const flag: FeatureFlag = {
       name: body.name,
       key: body.key,
-      kind:
-        variations.length === 2 &&
-        variations[0]?.value === true &&
-        variations[1]?.value === false
-          ? "boolean"
-          : "multivariate",
+      kind: boolean ? "boolean" : "multivariate",
       ...(body.description === undefined
         ? {}
         : { description: body.description }),
       _version: 1,
       creationDate: FIXED_TIMESTAMP,
       clientSideAvailability: clone(
-        body.clientSideAvailability ?? {
-          usingMobileKey: false,
-          usingEnvironmentId: false,
-        },
+        body.clientSideAvailability ??
+          projectDefaults?.defaultClientSideAvailability ?? {
+            usingMobileKey: false,
+            usingEnvironmentId: false,
+          },
       ),
       variations,
-      temporary: body.temporary ?? true,
-      tags: clone(body.tags ?? []),
+      temporary: body.temporary ?? projectDefaults?.temporary ?? true,
+      tags: clone(body.tags ?? projectDefaults?.tags ?? []),
       _links: {
         parent: link(`/api/v2/flags/${projectKey}`),
         self: link(`/api/v2/flags/${projectKey}/${body.key}`),

@@ -307,3 +307,59 @@ test("scheduled flag changes run in order and are removed after applying", async
     false,
   );
 });
+
+test("project defaults affect only later flags and explicit fields take precedence", async () => {
+  const value = await baseline();
+  const project = "commerce-platform";
+  const existing = value.getFlag(project, "checkout-redesign");
+  const defaults = value.getFlagDefaults(project);
+  defaults.booleanDefaults = {
+    ...defaults.booleanDefaults,
+    trueDisplayName: "Enabled",
+    onVariation: 1,
+    offVariation: 0,
+  };
+  defaults.tags = ["managed"];
+  value.putFlagDefaults(project, defaults);
+
+  const created = value.createFlag(project, {
+    key: "new-defaults",
+    name: "New defaults",
+  });
+  assert.deepEqual(created.tags, ["managed"]);
+  assert.equal(created.variations[0]?.name, "Enabled");
+  assert.equal(
+    (created.environments.staging as FlagEnvironmentConfig).fallthrough
+      .variation,
+    1,
+  );
+  assert.equal(
+    (created.environments.staging as FlagEnvironmentConfig).offVariation,
+    0,
+  );
+  value.createEnvironment(project, {
+    key: "preview",
+    name: "Preview",
+    color: "7f58af",
+  });
+  const preview = value.getFlag(project, created.key).environments
+    .preview as FlagEnvironmentConfig;
+  assert.equal(preview.fallthrough.variation, 1);
+  assert.equal(preview.offVariation, 0);
+  assert.deepEqual(
+    value.getFlag(project, existing.key).variations,
+    existing.variations,
+  );
+
+  const explicit = value.createFlag(project, {
+    key: "explicit-defaults",
+    name: "Explicit defaults",
+    tags: [],
+    defaults: { onVariation: 0, offVariation: 1 },
+  });
+  assert.deepEqual(explicit.tags, []);
+  assert.equal(
+    (explicit.environments.staging as FlagEnvironmentConfig).offVariation,
+    1,
+  );
+});
