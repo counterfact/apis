@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import test from "node:test";
 
+import type { DependentFlagsByEnvironment } from "../types/components/schemas/DependentFlagsByEnvironment.js";
+import type { MultiEnvironmentDependentFlags } from "../types/components/schemas/MultiEnvironmentDependentFlags.js";
+import type { FlagEnvironmentConfig } from "../routes/_.context.js";
 import type { FeatureFlagScheduledChange } from "../types/components/schemas/FeatureFlagScheduledChange.js";
 import type { upsertPayloadRep } from "../types/components/schemas/upsertPayloadRep.js";
 import type { FlagLinkRep } from "../types/components/schemas/FlagLinkRep.js";
@@ -381,4 +384,62 @@ test("project flag defaults can be read, replaced, and atomically patched", asyn
   };
   assert.equal(created.temporary, false);
   assert.deepEqual(created.tags, ["billing", "customer-facing"]);
+});
+
+test("flag copy and prerequisite queries agree across environments", async () => {
+  context.reset();
+  context.createProject({ key: "discovery", name: "Discovery" });
+  context.createFlag("discovery", { key: "search", name: "Search" });
+  context.createFlag("discovery", {
+    key: "semantic-search",
+    name: "Semantic search",
+  });
+  context.patchFlag("discovery", "semantic-search", {
+    patch: [
+      {
+        op: "add",
+        path: "/environments/test/prerequisites/-",
+        value: { key: "search", variation: 0 },
+      },
+    ],
+  });
+  const flags = "/api/v2/flags/discovery";
+  const before = await request(`${flags}/production/search/dependent-flags`);
+  assert.equal(before.status, 200);
+  assert.deepEqual(((await before.json()) as { items: unknown[] }).items, []);
+  const copy = await request(`${flags}/semantic-search/copy`, {
+    method: "POST",
+    body: JSON.stringify({
+      source: { key: "test" },
+      target: { key: "production" },
+      includedActions: ["updatePrerequisites"],
+    }),
+  });
+  assert.equal(copy.status, 201);
+  const response = (await copy.json()) as {
+    environments: { production: FlagEnvironmentConfig };
+  };
+  assert.deepEqual(response.environments.production.prerequisites, [
+    { key: "search", variation: 0 },
+  ]);
+
+  const after = await request(`${flags}/production/search/dependent-flags`);
+  assert.equal(after.status, 200);
+  assert.deepEqual(
+    ((await after.json()) as DependentFlagsByEnvironment).items.map(
+      ({ key }) => key,
+    ),
+    ["semantic-search"],
+  );
+  const all = await request(`${flags}/search/dependent-flags`);
+  assert.equal(all.status, 200);
+  assert.deepEqual(
+    ((await all.json()) as MultiEnvironmentDependentFlags).items.map(
+      ({ key, environments }) => [
+        key,
+        environments.map(({ key: environment }) => environment),
+      ],
+    ),
+    [["semantic-search", ["production", "test"]]],
+  );
 });

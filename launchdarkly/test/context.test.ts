@@ -363,3 +363,33 @@ test("project defaults affect only later flags and explicit fields take preceden
     1,
   );
 });
+
+test("flag copy enforces environment versions and copies only selected fields", async () => {
+  const value = await baseline();
+  const project = "commerce-platform";
+  const key = "search-v2";
+  const starting = value.patchFlag(project, key, {
+    patch: [
+      { op: "replace", path: "/environments/staging/on", value: true },
+      { op: "replace", path: "/environments/staging/offVariation", value: 0 },
+    ],
+  });
+  const source = starting.environments.staging as FlagEnvironmentConfig;
+  const target = starting.environments.production as FlagEnvironmentConfig;
+  const request = {
+    source: { key: "staging", currentVersion: source.version },
+    target: { key: "production", currentVersion: target.version },
+    includedActions: ["updateOn" as const],
+  };
+  const copied = value.copyFlagConfiguration(project, key, request);
+  const updated = copied.environments.production as FlagEnvironmentConfig;
+  assert.equal(updated.on, true);
+  assert.equal(updated.offVariation, target.offVariation);
+  assert.equal(updated.salt, target.salt);
+  assert.equal(updated.version, target.version + 1);
+  assert.deepEqual(copied.environments.staging, source);
+  assert.throws(() => value.copyFlagConfiguration(project, key, request), {
+    status: 409,
+  });
+  assert.equal(value.getFlag(project, key)._version, copied._version);
+});

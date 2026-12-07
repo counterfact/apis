@@ -1,4 +1,7 @@
 import type { Context$ } from "../types/_.context.js";
+import type { FlagCopyConfigPost } from "../types/components/schemas/FlagCopyConfigPost.js";
+import type { DependentFlagsByEnvironment } from "../types/components/schemas/DependentFlagsByEnvironment.js";
+import type { MultiEnvironmentDependentFlags } from "../types/components/schemas/MultiEnvironmentDependentFlags.js";
 import type { Defaults } from "../types/components/schemas/Defaults.js";
 import type { UpsertFlagDefaultsPayload } from "../types/components/schemas/UpsertFlagDefaultsPayload.js";
 import type { upsertPayloadRep } from "../types/components/schemas/upsertPayloadRep.js";
@@ -627,6 +630,37 @@ function createFlagEnvironment(
   };
 }
 
+const flagCopyFields = {
+  updateOn: ["on"],
+  updateRules: ["rules"],
+  updateFallthrough: ["fallthrough"],
+  updateOffVariation: ["offVariation"],
+  updatePrerequisites: ["prerequisites"],
+  updateTargets: ["targets", "contextTargets"],
+  updateFlagConfigMigrationSettings: ["migrationSettings"],
+} as const;
+
+function flagApiPath(projectKey: string, flagKey: string): string {
+  return `/api/v2/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(flagKey)}`;
+}
+
+function flagSite(projectKey: string, environmentKey: string, flagKey: string) {
+  return {
+    href: `/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}/features/${encodeURIComponent(flagKey)}`,
+    type: "text/html",
+  };
+}
+
+function dependsOn(
+  flag: FeatureFlag,
+  environmentKey: string,
+  prerequisiteKey: string,
+): boolean {
+  return flagConfig(flag, environmentKey).prerequisites.some(
+    ({ key }) => key === prerequisiteKey,
+  );
+}
+
 export function scheduledChangesPath(scope: FlagEnvironmentScope): string {
   const project = encodeURIComponent(scope.projectKey);
   const flag = encodeURIComponent(scope.featureFlagKey);
@@ -1052,6 +1086,132 @@ export class Context {
       else project.flags[flagKey] = candidate;
     }
     return clone(candidate);
+  }
+
+  copyFlagConfiguration(
+    projectKey: string,
+    flagKey: string,
+    body: FlagCopyConfigPost,
+  ): FeatureFlag {
+    const project = this.requireProject(projectKey);
+    const flag = clone(this.requireFlag(projectKey, flagKey));
+    const sourceKey = requireString(body?.source?.key, "source.key");
+    const targetKey = requireString(body?.target?.key, "target.key");
+    if (sourceKey === targetKey)
+      invalid("Source and target environments must be different");
+    if (
+      !Object.hasOwn(project.environments, sourceKey) ||
+      !Object.hasOwn(project.environments, targetKey)
+    ) {
+      invalid("Source and target must be environments in the project");
+    }
+
+    const source = flagConfig(flag, sourceKey);
+    const target = flagConfig(flag, targetKey);
+    for (const [input, version] of [
+      [body.source, source.version],
+      [body.target, target.version],
+    ] as const) {
+      if (
+        input.currentVersion !== undefined &&
+        input.currentVersion !== version
+      ) {
+        throw new DomainError(
+          409,
+          "optimistic_locking_error",
+          `Flag configuration version in '${input.key}' is ${version}`,
+        );
+      }
+    }
+    const { includedActions, excludedActions } = body;
+    if (includedActions !== undefined && excludedActions !== undefined) {
+      invalid("Specify includedActions or excludedActions");
+    }
+    const requested = requireStringArray(
+      includedActions ?? excludedActions ?? [],
+      "actions",
+    );
+    if (requested.some((action) => !Object.hasOwn(flagCopyFields, action)))
+      invalid("Unknown flag copy action");
+    for (const [action, fields] of Object.entries(flagCopyFields)) {
+      if (
+        includedActions
+          ? !requested.includes(action)
+          : requested.includes(action)
+      )
+        continue;
+      // Reflect preserves the relationship between a field name and its value.
+      for (const field of fields) {
+        if (Object.hasOwn(source, field))
+          Reflect.set(target, field, clone(source[field]));
+        else Reflect.deleteProperty(target, field);
+      }
+    }
+    flag._version += 1;
+    target.version += 1;
+    target.lastModified = FIXED_TIMESTAMP;
+    project.flags[flagKey] = flag;
+    return clone(flag);
+  }
+
+  listDependentFlagsByEnvironment(
+    scope: FlagEnvironmentScope,
+  ): DependentFlagsByEnvironment {
+    const { projectKey, environmentKey, featureFlagKey } = scope;
+    const anchor = this.requireFlag(projectKey, featureFlagKey);
+    flagConfig(anchor, environmentKey);
+    const project = this.requireProject(projectKey);
+    const base = `/api/v2/flags/${encodeURIComponent(projectKey)}/${encodeURIComponent(environmentKey)}/${encodeURIComponent(featureFlagKey)}`;
+    return {
+      _links: { self: link(`${base}/dependent-flags`) },
+      _site: flagSite(projectKey, environmentKey, featureFlagKey),
+      items: Object.values(project.flags)
+        .filter(
+          (flag) =>
+            flag.key !== featureFlagKey &&
+            dependsOn(flag, environmentKey, featureFlagKey),
+        )
+        .map(({ key, name }) => ({
+          key,
+          name,
+          _links: { self: link(flagApiPath(projectKey, key)) },
+          _site: flagSite(projectKey, environmentKey, key),
+        })),
+    };
+  }
+
+  listDependentFlags(
+    projectKey: string,
+    flagKey: string,
+  ): MultiEnvironmentDependentFlags {
+    this.requireFlag(projectKey, flagKey);
+    const project = this.requireProject(projectKey);
+    const environments = Object.values(project.environments);
+    return {
+      _links: {
+        self: link(`${flagApiPath(projectKey, flagKey)}/dependent-flags`),
+      },
+      _site: flagSite(projectKey, "~", flagKey),
+      items: Object.values(project.flags)
+        .filter((flag) => flag.key !== flagKey)
+        .flatMap((flag) => {
+          const matches = environments
+            .filter(({ key }) => dependsOn(flag, key, flagKey))
+            .map(({ key, name }) => ({
+              key,
+              name,
+              _links: {
+                self: link(
+                  `/api/v2/projects/${encodeURIComponent(projectKey)}/environments/${encodeURIComponent(key)}`,
+                ),
+              },
+              _site: flagSite(projectKey, key, flag.key),
+            }));
+          return matches.length
+            ? [{ key: flag.key, name: flag.name, environments: matches }]
+            : [];
+        }),
+    };
   }
 
   deleteFlag(projectKey: string, flagKey: string): void {
