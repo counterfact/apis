@@ -17,8 +17,7 @@ export const PATCH: patchFeatureFlag = async ($) => {
       $.path.featureFlagKey,
       $.body as unknown as FeatureFlagPatchInput,
       {
-        dryRun: ($ as unknown as { query?: { dryRun?: boolean } }).query
-          ?.dryRun,
+        dryRun: $.query.dryRun,
         contentType: contentType($.headers as Record<string, unknown>),
       },
     ),

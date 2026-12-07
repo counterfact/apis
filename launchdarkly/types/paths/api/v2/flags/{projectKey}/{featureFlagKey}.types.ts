@@ -13,7 +13,6 @@ import type { UnauthorizedErrorRep } from "../../../../../components/schemas/Una
 import type { ForbiddenErrorRep } from "../../../../../components/schemas/ForbiddenErrorRep.js";
 import type { NotFoundErrorRep } from "../../../../../components/schemas/NotFoundErrorRep.js";
 import type { RateLimitedErrorRep } from "../../../../../components/schemas/RateLimitedErrorRep.js";
-import type { PatchWithComment } from "../../../../../components/schemas/PatchWithComment.js";
 import type { InvalidRequestErrorRep } from "../../../../../components/schemas/InvalidRequestErrorRep.js";
 import type { MethodNotAllowedErrorRep } from "../../../../../components/schemas/MethodNotAllowedErrorRep.js";
 import type { StatusConflictErrorRep } from "../../../../../components/schemas/StatusConflictErrorRep.js";
@@ -1299,12 +1298,17 @@ export type getFeatureFlag = (
  */
 export type patchFeatureFlag = (
   $: OmitValueWhenNever<{
-    query: never;
+    query: patchFeatureFlag_Query;
     querystring: never;
     path: patchFeatureFlag_Path;
     headers: patchFeatureFlag_Headers;
     cookie: never;
-    body: PatchWithComment;
+    body:
+      | {
+          comment?: string;
+          patch: Array<{ op: string; path: string; value: unknown }>;
+        }
+      | { environmentKey?: string; comment?: string; instructions: Array<{}> };
     context: Context;
     response: ResponseBuilderFactory<{
       200: {
@@ -1480,14 +1484,15 @@ export type getFeatureFlag_Path = {
 
 export type getFeatureFlag_Headers = { Authorization: string };
 
+export type patchFeatureFlag_Query = {
+  /**
+   * Preview a change without persisting it.
+   */
+  dryRun?: boolean;
+};
+
 export type patchFeatureFlag_Path = {
-  /**
-   * The project key
-   */
   projectKey: string;
-  /**
-   * The feature flag key. The key identifies the flag in your code.
-   */
   featureFlagKey: string;
 };
 

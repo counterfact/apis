@@ -1,0 +1,56 @@
+overlay: 1.0.0
+info:
+  title: LaunchDarkly feature flag semantic patch
+  version: 1.0.0
+actions:
+  - target: $.paths['/api/v2/flags/{projectKey}/{featureFlagKey}'].patch.requestBody.content['application/json'].schema
+    remove: true
+  - target: $.paths['/api/v2/flags/{projectKey}/{featureFlagKey}'].patch.requestBody.content['application/json']
+    update:
+      schema:
+        oneOf:
+          - type: object
+            required: [patch]
+            properties:
+              comment:
+                type: string
+              patch:
+                type: array
+                items:
+                  type: object
+                  required: [op, path, value]
+                  properties:
+                    op:
+                      type: string
+                    path:
+                      type: string
+                    value: {}
+          - type: object
+            required: [instructions]
+            properties:
+              environmentKey:
+                type: string
+              comment:
+                type: string
+              instructions:
+                type: array
+                items:
+                  type: object
+  - target: $.paths['/api/v2/flags/{projectKey}/{featureFlagKey}'].patch
+    update:
+      parameters:
+        - name: projectKey
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: featureFlagKey
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: dryRun
+          in: query
+          description: Preview a change without persisting it.
+          schema:
+            type: boolean

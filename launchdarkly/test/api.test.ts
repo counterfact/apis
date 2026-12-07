@@ -54,6 +54,9 @@ test.before(async () => {
     buildCache: false,
     generate: { prune: false, routes: false, types: false },
     openApiPath,
+    overlays: [
+      fileURLToPath(new URL("../semantic-patch.overlay.yaml", import.meta.url)),
+    ],
     port,
     prefix: "",
     proxyPaths: new Map([["", false]]),
@@ -61,9 +64,7 @@ test.before(async () => {
     startAdminApi: false,
     startRepl: false,
     startServer: true,
-    // Semantic patch support is a current-documentation overlay on the pinned
-    // 2024 contract, so handler tests intentionally bypass request validation.
-    validateRequests: false,
+    validateRequests: true,
     validateResponses: true,
     watch: { routes: false, types: false },
   };
@@ -116,20 +117,26 @@ test("enforces the local credential and supports a project-to-flag workflow", as
     variations: Array<{ _id: string }>;
   };
 
-  const enabled = await request("/api/v2/flags/storefront/alternate-checkout", {
-    method: "PATCH",
-    headers: {
-      "content-type":
-        "application/json; domain-model=launchdarkly.semanticpatch",
+  const enabled = await request(
+    "/api/v2/flags/storefront/alternate-checkout?dryRun=false",
+    {
+      method: "PATCH",
+      headers: {
+        "content-type":
+          "application/json; domain-model=launchdarkly.semanticpatch",
+      },
+      body: JSON.stringify({
+        environmentKey: "preview",
+        instructions: [
+          { kind: "turnFlagOn" },
+          {
+            kind: "updateOffVariation",
+            variationId: created.variations[1]!._id,
+          },
+        ],
+      }),
     },
-    body: JSON.stringify({
-      environmentKey: "preview",
-      instructions: [
-        { kind: "turnFlagOn" },
-        { kind: "updateOffVariation", variationId: created.variations[1]!._id },
-      ],
-    }),
-  });
+  );
   assert.equal(enabled.status, 200);
   assert.equal(
     ((await enabled.json()) as { _version: number })._version,
@@ -141,6 +148,27 @@ test("enforces the local credential and supports a project-to-flag workflow", as
   );
   assert.equal(status.status, 200);
   assert.equal(((await status.json()) as { name: string }).name, "active");
+
+  const jsonPatch = await request(
+    "/api/v2/flags/storefront/alternate-checkout",
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        patch: [
+          {
+            op: "add",
+            path: "/description",
+            value: "Rolls out the new checkout.",
+          },
+        ],
+      }),
+    },
+  );
+  assert.equal(jsonPatch.status, 200);
+  assert.equal(
+    context.getFlag("storefront", "alternate-checkout").description,
+    "Rolls out the new checkout.",
+  );
 });
 
 test("semantic patches are atomic and dry runs do not persist", async () => {
