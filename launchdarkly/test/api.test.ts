@@ -567,3 +567,59 @@ test("SDK key rotation is persisted and isolated from the REST credential", asyn
     401,
   );
 });
+
+test("flag trigger management persists action changes and deletion over HTTP", async () => {
+  context.reset();
+  context.createProject({ key: "warehouse", name: "Warehouse" });
+  context.createFlag("warehouse", {
+    key: "optimized-packing",
+    name: "Optimized packing",
+  });
+  const path = "/api/v2/flags/warehouse/optimized-packing/triggers/production";
+  const create = await request(path, {
+    method: "POST",
+    body: JSON.stringify({
+      integrationKey: "generic-trigger",
+      instructions: [{ kind: "turnFlagOn" }],
+    }),
+  });
+  assert.equal(create.status, 201);
+  const trigger = (await create.json()) as { _id: string; enabled: boolean };
+  assert.equal(trigger.enabled, true);
+  const itemPath = `${path}/${trigger._id}`;
+  const patch = await request(itemPath, {
+    method: "PATCH",
+    headers: {
+      "content-type":
+        "application/json; domain-model=launchdarkly.semanticpatch",
+    },
+    body: JSON.stringify({
+      instructions: [
+        {
+          kind: "replaceTriggerActionInstructions",
+          value: [{ kind: "turnFlagOff" }],
+        },
+      ],
+    }),
+  });
+  assert.equal(patch.status, 200);
+  const item = await request(itemPath);
+  assert.equal(item.status, 200);
+  assert.deepEqual(
+    ((await item.json()) as { instructions: unknown[] }).instructions,
+    [{ kind: "turnFlagOff" }],
+  );
+  const collection = await request(path);
+  assert.equal(collection.status, 200);
+  assert.deepEqual(
+    ((await collection.json()) as { items: Array<{ _id: string }> }).items.map(
+      ({ _id }) => _id,
+    ),
+    [trigger._id],
+  );
+
+  const removed = await request(itemPath, { method: "DELETE" });
+  assert.equal(removed.status, 204);
+  assert.equal(await removed.text(), "");
+  assert.equal((await request(itemPath)).status, 404);
+});

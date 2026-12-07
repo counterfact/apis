@@ -1,3 +1,6 @@
+import type { FlagTriggerInput } from "../types/components/schemas/FlagTriggerInput.js";
+import type { triggerPost } from "../types/components/schemas/triggerPost.js";
+import type { TriggerWorkflowRep } from "../types/components/schemas/TriggerWorkflowRep.js";
 import type { RootResponse } from "../types/components/schemas/RootResponse.js";
 import type { VersionsRep } from "../types/components/schemas/VersionsRep.js";
 import type { TagCollection } from "../types/components/schemas/TagCollection.js";
@@ -134,12 +137,20 @@ export type FlagEnvironmentScope = {
   environmentKey: string;
 };
 
+type FlagTrigger = TriggerWorkflowRep & {
+  _id: string;
+  _version: number;
+  enabled: boolean;
+  triggerURL: string;
+};
+
 export type ProjectState = {
   project: Project;
   flagDefaults?: UpsertFlagDefaultsPayload;
   environments: Record<string, Environment>;
   flags: Record<string, FeatureFlag>;
   flagLinks: Map<string, Array<FlagLinkRep>>;
+  flagTriggers: Map<string, Map<string, Map<string, FlagTrigger>>>;
   scheduledChanges: Map<string, Map<string, Array<FeatureFlagScheduledChange>>>;
   segments: Record<string, Record<string, UserSegment>>;
 };
@@ -666,6 +677,14 @@ function dependsOn(
   );
 }
 
+export function flagTriggersPath(scope: FlagEnvironmentScope): string {
+  return `${flagApiPath(scope.projectKey, scope.featureFlagKey)}/triggers/${encodeURIComponent(scope.environmentKey)}`;
+}
+
+function simulatorTriggerUrl(id: string, version: number): string {
+  return `https://launchdarkly-trigger.example.invalid/${id}/${version}`;
+}
+
 export function scheduledChangesPath(scope: FlagEnvironmentScope): string {
   const project = encodeURIComponent(scope.projectKey);
   const flag = encodeURIComponent(scope.featureFlagKey);
@@ -684,13 +703,11 @@ function scheduledExecutionDate(timestamp: unknown): number {
   return timestamp;
 }
 
-function scheduledFlagInstructions(value: unknown): Array<SemanticInstruction> {
+function singleToggleInstruction(value: unknown): Array<SemanticInstruction> {
   const kind =
     Array.isArray(value) && value.length === 1 ? value[0]?.kind : undefined;
   if (kind !== "turnFlagOn" && kind !== "turnFlagOff") {
-    return invalid(
-      "A scheduled change requires exactly one turnFlagOn or turnFlagOff instruction",
-    );
+    return invalid("Provide exactly one turnFlagOn or turnFlagOff instruction");
   }
   return [{ kind }];
 }
@@ -827,6 +844,7 @@ export class Context {
       environments: {},
       flags: {},
       flagLinks: new Map(),
+      flagTriggers: new Map(),
       scheduledChanges: new Map(),
       segments: {},
     };
@@ -1042,6 +1060,8 @@ export class Context {
       invalid("The last environment cannot be deleted");
     delete project.environments[environmentKey];
     delete project.segments[environmentKey];
+    for (const triggers of project.flagTriggers.values())
+      triggers.delete(environmentKey);
     for (const changes of project.scheduledChanges.values())
       changes.delete(environmentKey);
     for (const flag of Object.values(project.flags)) {
@@ -1322,6 +1342,7 @@ export class Context {
     this.requireFlag(projectKey, flagKey);
     delete project.flags[flagKey];
     project.flagLinks.delete(flagKey);
+    project.flagTriggers.delete(flagKey);
     project.scheduledChanges.delete(flagKey);
   }
 
@@ -1440,6 +1461,87 @@ export class Context {
     links.splice(index, 1);
   }
 
+  listFlagTriggers(scope: FlagEnvironmentScope): Array<FlagTrigger> {
+    return clone(Array.from(this.flagTriggersFor(scope).values()));
+  }
+
+  getFlagTrigger(scope: FlagEnvironmentScope, id: string): FlagTrigger {
+    const trigger = this.flagTriggersFor(scope).get(id);
+    return trigger ? clone(trigger) : notFound("flag trigger", id);
+  }
+
+  createFlagTrigger(
+    scope: FlagEnvironmentScope,
+    body: triggerPost,
+  ): FlagTrigger {
+    const triggers = this.flagTriggersFor(scope);
+    const integration = requireString(body?.integrationKey, "integrationKey");
+    const instructions = singleToggleInstruction(
+      body.instructions ?? [{ kind: "turnFlagOn" }],
+    );
+    const id = this.allocateResourceId();
+    const trigger: FlagTrigger = {
+      _id: id,
+      _version: 1,
+      _creationDate: FIXED_TIMESTAMP,
+      _maintainerId: "simulator-member",
+      _integrationKey: integration,
+      _triggerCount: 0,
+      _recentTriggerBodies: [],
+      enabled: true,
+      instructions,
+      triggerURL: simulatorTriggerUrl(id, 1),
+      _links: { self: link(`${flagTriggersPath(scope)}/${id}`) },
+    };
+
+    triggers.set(id, trigger);
+    const flags = this.requireProject(scope.projectKey).flagTriggers;
+    const environments = flags.get(scope.featureFlagKey) ?? new Map();
+    environments.set(scope.environmentKey, triggers);
+    flags.set(scope.featureFlagKey, environments);
+    return clone(trigger);
+  }
+
+  patchFlagTrigger(
+    scope: FlagEnvironmentScope,
+    id: string,
+    body: FlagTriggerInput,
+  ): FlagTrigger {
+    const triggers = this.flagTriggersFor(scope);
+    const trigger = triggers.get(id);
+    if (!trigger) return notFound("flag trigger", id);
+    if (!Array.isArray(body?.instructions) || body.instructions.length === 0) {
+      invalid("At least one trigger instruction is required");
+    }
+
+    const updated = clone(trigger);
+    updated._version += 1;
+    for (const instruction of body.instructions ?? []) {
+      switch (instruction?.kind) {
+        case "replaceTriggerActionInstructions":
+          updated.instructions = singleToggleInstruction(instruction.value);
+          break;
+        case "cycleTriggerUrl":
+          updated.triggerURL = simulatorTriggerUrl(id, updated._version);
+          break;
+        case "enableTrigger":
+          updated.enabled = true;
+          break;
+        case "disableTrigger":
+          updated.enabled = false;
+          break;
+        default:
+          invalid("Unsupported flag trigger instruction");
+      }
+    }
+    triggers.set(id, updated);
+    return clone(updated);
+  }
+
+  deleteFlagTrigger(scope: FlagEnvironmentScope, id: string): void {
+    if (!this.flagTriggersFor(scope).delete(id)) notFound("flag trigger", id);
+  }
+
   listScheduledChanges(
     scope: FlagEnvironmentScope,
   ): Array<FeatureFlagScheduledChange> {
@@ -1465,7 +1567,7 @@ export class Context {
   ): FeatureFlagScheduledChange {
     const changes = this.scheduledChangesFor(scope);
     const executionDate = scheduledExecutionDate(body.executionDate);
-    const instructions = scheduledFlagInstructions(body.instructions);
+    const instructions = singleToggleInstruction(body.instructions);
     if (
       !ignoreConflicts &&
       changes.some((change) => change.executionDate === executionDate)
@@ -1518,7 +1620,7 @@ export class Context {
     for (const instruction of body.instructions) {
       switch (instruction?.kind) {
         case "replaceScheduledChangesInstructions":
-          candidate.instructions = scheduledFlagInstructions(instruction.value);
+          candidate.instructions = singleToggleInstruction(instruction.value);
           break;
         case "updateScheduledChangesExecutionDate":
           candidate.executionDate = scheduledExecutionDate(instruction.value);
@@ -1560,7 +1662,7 @@ export class Context {
             const change = changes[0];
             this.patchFlag(projectKey, featureFlagKey, {
               environmentKey,
-              instructions: scheduledFlagInstructions(change.instructions),
+              instructions: singleToggleInstruction(change.instructions),
             });
             changes.shift();
           }
@@ -1705,6 +1807,18 @@ export class Context {
 
   private allocateResourceId(): string {
     return (this.state.nextResourceId++).toString(16).padStart(24, "0");
+  }
+
+  private flagTriggersFor(
+    scope: FlagEnvironmentScope,
+  ): Map<string, FlagTrigger> {
+    const flag = this.requireFlag(scope.projectKey, scope.featureFlagKey);
+    flagConfig(flag, scope.environmentKey);
+    return (
+      this.requireProject(scope.projectKey)
+        .flagTriggers.get(scope.featureFlagKey)
+        ?.get(scope.environmentKey) ?? new Map()
+    );
   }
 
   private scheduledChangesFor(

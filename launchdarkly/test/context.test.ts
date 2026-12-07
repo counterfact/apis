@@ -464,3 +464,36 @@ test("rotating one SDK key preserves the other credential and other environments
   );
   assert.deepEqual(value.getEnvironment(project, "staging"), rotated);
 });
+
+test("trigger edits are atomic, and URL rotation is visible in its environment", async () => {
+  const value = await baseline();
+  const scope = {
+    projectKey: "commerce-platform",
+    featureFlagKey: "search-v2",
+    environmentKey: "staging",
+  };
+  const original = value.createFlagTrigger(scope, {
+    integrationKey: "generic-trigger",
+  });
+  assert.throws(
+    () =>
+      value.patchFlagTrigger(scope, original._id, {
+        instructions: [
+          { kind: "disableTrigger" },
+          { kind: "unknownInstruction" },
+        ],
+      }),
+    { status: 400 },
+  );
+  assert.deepEqual(value.getFlagTrigger(scope, original._id), original);
+  const changed = value.patchFlagTrigger(scope, original._id, {
+    instructions: [{ kind: "cycleTriggerUrl" }, { kind: "disableTrigger" }],
+  });
+  assert.notEqual(changed.triggerURL, original.triggerURL);
+  assert.equal(changed.enabled, false);
+  assert.equal(changed._version, original._version + 1);
+  assert.deepEqual(
+    value.listFlagTriggers({ ...scope, environmentKey: "production" }),
+    [],
+  );
+});
