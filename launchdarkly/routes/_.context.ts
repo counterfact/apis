@@ -1016,6 +1016,24 @@ export class Context {
     return clone(candidate);
   }
 
+  resetEnvironmentKey(
+    projectKey: string,
+    environmentKey: string,
+    field: "apiKey" | "mobileKey",
+    expiry?: number,
+  ): Environment {
+    const project = this.requireProject(projectKey);
+    const environment = this.getEnvironment(projectKey, environmentKey);
+    if (expiry !== undefined && (!Number.isSafeInteger(expiry) || expiry < 0)) {
+      invalid("expiry must be a non-negative Unix millisecond value");
+    }
+
+    const prefix = field === "apiKey" ? "sdk" : "mob";
+    environment[field] = `${prefix}-simulator-${this.allocateResourceId()}`;
+    project.environments[environmentKey] = environment;
+    return clone(environment);
+  }
+
   deleteEnvironment(projectKey: string, environmentKey: string): void {
     const project = this.requireProject(projectKey);
     if (!project.environments[environmentKey])

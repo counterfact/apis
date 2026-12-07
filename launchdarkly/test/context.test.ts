@@ -439,3 +439,28 @@ test("tag discovery reflects current state and filters archived flags", async ()
     [],
   );
 });
+
+test("rotating one SDK key preserves the other credential and other environments", async () => {
+  const value = await baseline();
+  const project = "commerce-platform";
+  const original = value.getEnvironment(project, "staging");
+  const legalExpiry = 1_800_000_000_000;
+  const rotated = value.resetEnvironmentKey(
+    project,
+    "staging",
+    "apiKey",
+    legalExpiry,
+  );
+  assert.notEqual(rotated.apiKey, original.apiKey);
+  assert.equal(rotated.mobileKey, original.mobileKey);
+  assert.deepEqual(value.getEnvironment(project, "staging"), rotated);
+  assert.notEqual(
+    value.getEnvironment(project, "production").apiKey,
+    rotated.apiKey,
+  );
+  assert.throws(
+    () => value.resetEnvironmentKey(project, "staging", "apiKey", -1),
+    { status: 400 },
+  );
+  assert.deepEqual(value.getEnvironment(project, "staging"), rotated);
+});

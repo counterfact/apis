@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import net from "node:net";
 import test from "node:test";
 
+import type { Environment } from "../types/components/schemas/Environment.js";
 import type { DependentFlagsByEnvironment } from "../types/components/schemas/DependentFlagsByEnvironment.js";
 import type { MultiEnvironmentDependentFlags } from "../types/components/schemas/MultiEnvironmentDependentFlags.js";
 import type { FlagEnvironmentConfig } from "../routes/_.context.js";
@@ -511,5 +512,30 @@ test("HTTP tag discovery reflects flag creation and validates resource kinds", a
   assert.equal(
     ((await invalid.json()) as { code: string }).code,
     "invalid_request",
+  );
+});
+
+test("SDK key rotation is persisted and isolated from the REST credential", async () => {
+  context.reset();
+  context.createProject({ key: "shipping", name: "Shipping" });
+  const path = "/api/v2/projects/shipping/environments/production";
+  const original = context.getEnvironment("shipping", "production");
+  const resetSdk = await request(`${path}/apiKey`, { method: "POST" });
+  assert.equal(resetSdk.status, 200);
+  const next = (await resetSdk.json()) as Environment;
+  assert.notEqual(next.apiKey, original.apiKey);
+  assert.equal(next.mobileKey, original.mobileKey);
+
+  const resetMobile = await request(`${path}/mobileKey`, { method: "POST" });
+  assert.equal(resetMobile.status, 200);
+  const mobile = (await resetMobile.json()) as Environment;
+  assert.notEqual(mobile.mobileKey, original.mobileKey);
+  assert.equal(mobile.apiKey, next.apiKey);
+  const read = await request(path);
+  assert.equal(read.status, 200);
+  assert.deepEqual(await read.json(), mobile);
+  assert.equal(
+    (await request(path, { headers: { authorization: mobile.apiKey } })).status,
+    401,
   );
 });
