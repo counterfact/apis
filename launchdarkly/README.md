@@ -5,9 +5,9 @@
 Use it to develop and test software that administers LaunchDarkly projects,
 environments, feature flags, and segments.
 
-It is deliberately **not** an implementation of LaunchDarkly feature-flag
-evaluation. Application SDKs, streaming, SDK keys, mobile keys, and
-client-side IDs are outside this simulator's scope.
+Applications can use the management API to test configuration changes, including
+rotation of synthetic SDK and mobile keys. Evaluation by SDKs and streaming
+services remain outside the HTTP simulation.
 
 ## Quick start
 
@@ -26,12 +26,12 @@ Authorization: ld-simulator-token
 For example, after starting the simulator, create and inspect a project:
 
 ```sh
-curl -X POST http://localhost:3000/api/v2/projects \
+curl -X POST http://localhost:3100/api/v2/projects \
   -H 'Authorization: ld-simulator-token' \
   -H 'Content-Type: application/json' \
   -d '{"key":"sample-project","name":"Sample project"}'
 
-curl http://localhost:3000/api/v2/projects/sample-project \
+curl http://localhost:3100/api/v2/projects/sample-project \
   -H 'Authorization: ld-simulator-token'
 ```
 
@@ -47,18 +47,29 @@ operation in that contract. That broad route surface is useful for client
 wiring, but it is not a promise that every generated endpoint behaves as the
 LaunchDarkly service.
 
-The hand-authored, stateful core covers the normal feature lifecycle:
+Hand-authored behavior covers project and environment management, project flag
+defaults, flag creation and status, flag links, scheduled flag changes,
+flag trigger management, configuration copy, prerequisite queries, tags, and
+standard targeting segments. Trigger URLs are synthetic references for testing
+management clients. API discovery serves local resource links, the pinned OpenAPI
+document, version metadata, and documentation-only IP ranges. SDK and mobile
+key rotation updates the environment record. SDK expiry affects real SDK
+authorization, which is outside the simulator’s scope.
 
-- projects and environments;
-- feature flags, their environment configuration, status, archive/restore,
-  and supported JSON Patch, JSON Merge Patch, and semantic-patch updates; and
-- standard segments used by feature-flag targeting.
+Scheduled changes support the snapshot’s `turnFlagOn` and `turnFlagOff`
+actions. The simulator treats two changes for the same flag, environment, and
+timestamp as a conflict unless the request sets `ignoreConflicts=true`. Apply
+the `applyScheduledChanges` scenario to execute the queue in date order.
 
-The simulator does not model real access tokens or roles, evaluation engines,
-SDK or streaming endpoints, scheduled changes, approvals, production clocks,
-analytics, exports, integrations, or rate-limit accounting. Its semantic-patch
-support is a documented compatibility overlay; LaunchDarkly may have added
-instructions after this pinned 2024 contract snapshot.
+Request validation is enabled. The scoped [semantic patch overlay](semantic-patch.overlay.yaml)
+adds support for semantic patch requests and the `dryRun` parameter. The
+vendored release is preserved. [Counterfact observations](COUNTERFACT_ISSUES.md)
+records runtime and generator behavior found while implementing the simulator.
+
+Run `npm run audit:operations -- --details` to list generated random, empty,
+and missing handlers in the pinned contract. Add `--check-complete` to fail when
+any remain. The audit detects generated scaffolding and the tests verify the
+simulated workflows.
 
 ## Scenarios
 
@@ -68,6 +79,7 @@ do not silently replace unrelated state.
 
 | Scenario                   | Effect                                                                                |
 | -------------------------- | ------------------------------------------------------------------------------------- |
+| `applyScheduledChanges`    | Applies the queued flag changes in execution-date order.                              |
 | `reset`                    | Restores the complete deterministic project, environment, flag, and segment baseline. |
 | `productionFlagOff`        | Turns a known production flag off.                                                    |
 | `canaryRollout`            | Adds a canary rollout to a known flag without replacing unrelated targeting.          |
@@ -108,5 +120,6 @@ vendored snapshot.
 npm run verify:spec      # snapshot hash, provenance, version, and path count
 npm run validate:openapi # OpenAPI parsing plus Redocly lint
 npm run generate         # regenerate Counterfact artifacts
+npm run audit:operations # summarize handler coverage
 npm run verify           # all package checks, including generation drift
 ```

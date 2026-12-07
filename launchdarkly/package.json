@@ -15,7 +15,8 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
-    "verify": "npm run verify:spec && npm run validate:openapi && npm run generate && git diff --exit-code && npm run typecheck && npm test && npm run lint"
+    "verify": "npm run verify:spec && npm run validate:openapi && npm run generate && git diff --exit-code && npm run typecheck && npm test && npm run lint",
+    "audit:operations": "node --import tsx scripts/audit-operations.ts"
   },
   "dependencies": {
     "counterfact": "2.16.0"
